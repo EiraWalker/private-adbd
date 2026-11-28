@@ -26,6 +26,7 @@ Remote access still requires a working relay, network path, and ACLs that allow 
 - Optional [Termux fork guardian](integrations/termux/README.md) for automatic monitoring, recovery, and conditional startup.
   See [startup prerequisites and limits](#optional-startup-and-automatic-recovery).
 - Optional [host upgrade installer](install/README.md) for already provisioned Termux-fork deployments, with explicit execution, checked payloads, and recovery checkpoints.
+- Optional [Termux pairing helper](util/README.md) to reauthorize an existing on-device key without switching away from the Android pairing dialog.
 - Explicit device identity with a required `--serial` argument.
 - One or two Android ADB RSA public keys. No network enrollment or pairing service.
 - TLS 1.3 only. Unknown keys and invalid policy files fail closed.

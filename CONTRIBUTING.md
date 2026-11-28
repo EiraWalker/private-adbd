@@ -56,6 +56,9 @@ These tests reconstruct the pinned Termux source delta; they do not build an APK
 or replace Java tests and Android upgrade acceptance. Keep the extension's source
 of truth in this repository and use Termux only as its APK integration target.
 
+For changes to the optional host utilities, run the offline suite with fictional
+targets and code inputs: `python -m unittest discover -s util/tests -v`.
+
 Keep device profiles, release inputs, maintenance records, SDK tools, APKs, private
 backups, and execution receipts outside the repository. Offline/model tests do not
 establish Android PackageManager, native TLS, lifecycle, or physical-input acceptance.
