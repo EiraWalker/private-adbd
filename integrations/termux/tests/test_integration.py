@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -432,7 +433,9 @@ class PublisherProcess(PublisherFixture):
         self.await_health(lambda h:h['uptime_ms']==1060250)
 
 
-class Wrapper(unittest.TestCase):
+class WrapperFixture(unittest.TestCase):
+    profile = 'phone'
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(dir=os.environ['INTEGRATION_WORK']); self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name); self.app=self.root/'app'
@@ -462,11 +465,12 @@ elif 'shell' in args:
  command=args[-1]
  if command=='ro.serialno' or command=='getprop ro.serialno': print((root/'actual.serial').read_text().strip())
  elif command=='-u' or command=='id -u': print((root/'actual.uid').read_text().strip())
- elif '/system/bin/sh /data/local/tmp/private-adbd/service.sh ' in command:
+ elif any('/system/bin/sh /data/local/tmp/'+base+'/service.sh ' in command for base in ('private-adbd', 'hermes-private-adb')):
   if (root/'client.response').exists() and 'service.sh recover' in command:
    sys.stdout.buffer.write((root/'client.response').read_bytes())
    sys.exit(int((root/'client.code').read_text()))
-  command=command.replace('/system/bin/sh /data/local/tmp/private-adbd/', '/bin/sh '+str(root)+'/')
+  for base in ('private-adbd', 'hermes-private-adb'):
+   command=command.replace('/system/bin/sh /data/local/tmp/'+base+'/', '/bin/sh '+str(root)+'/')
   for probe, field in (('/system/bin/getprop ro.serialno','serial'),('/system/bin/id -u','uid')):
    observed=root/('inline.'+field)
    command=command.replace(probe,'cat '+str(observed if observed.exists() else root/('actual.'+field)))
@@ -496,8 +500,22 @@ printf 'publisher ensure\\n' >>"${0%/*}/remote.calls"
 exit "$(cat "${0%/*}/publisher.code")"
 ''')
         self.script=self.root/'private-adbd'
-        text=(SOURCE/'private-adbd').read_text() if (SOURCE/'private-adbd').exists() else 'echo missing-wrapper >&2; exit 127\n'
-        text=text.replace('/data/data/com.termux',str(self.app))
+        source = SOURCE/'private-adbd'
+        logical = self.app
+        if self.profile == 'tablet':
+            source = self.root/'tablet-build'
+            subprocess.run([sys.executable, str(SOURCE/'build-wrapper.py'), 'tablet', str(source),
+                            '--serial-file', str(self.state/'device.serial')], check=True)
+            (self.state/'device.serial').unlink()  # The fixed identity needs no additional on-device file.
+            logical = self.root/'logical-app'
+            logical.symlink_to(self.app, target_is_directory=True)
+            keys = self.home/'.android'
+            keys.mkdir(mode=0o700)
+            for key in ('adbkey', 'adbkey.pub'):
+                (keys/key).write_text('fixture only\n')
+                (keys/key).chmod(0o600)
+        text = source.read_text().replace('/data/data/com.termux', str(logical))
+        text = text.replace('/data/user/0/com.termux', str(self.app))
         text=text.replace('export PATH="$PREFIX/bin:/system/bin"','export PATH="$PREFIX/bin:/usr/bin:/bin"')
         self.script.write_text(text)
 
@@ -523,6 +541,8 @@ exit "$(cat "${0%/*}/publisher.code")"
         path.chmod(0o600)
         return path
 
+
+class Wrapper(WrapperFixture):
     def test_reconcile_pending_stale_observation_is_silent_without_adb(self):
         pending = self.pending_record()
         self.assertEqual(pending.read_bytes(), b'unconfirmed\n')  # guardian's advisory read
@@ -1070,6 +1090,135 @@ exec /usr/bin/mv "$@"
                          (0, 'Private ADB is healthy on this phone.\n', ''))
         self.assertFalse(pending.exists())
         self.assertEqual(self.rows(), [], 'reconnect requests the guardian, not the native channel')
+
+
+
+class TabletWrapper(WrapperFixture):
+    profile = 'tablet'
+
+    def controls(self, *, stopped=False, paused=False):
+        prefs = self.app/'shared_prefs'
+        prefs.mkdir(mode=0o771, exist_ok=True)
+        path = prefs/'private_adb_autostart.xml'
+        path.write_text('<?xml version="1.0" encoding="utf-8" standalone="yes" ?>\n<map>\n'
+                        '    <string name="phase">bootstrap</string>\n'
+                        '    <int name="lastCandidatePort" value="37001" />\n'
+                        '    <long name="phaseElapsedMs" value="1810" />\n'
+                        f'    <boolean name="userStopped" value="{str(stopped).lower()}" />\n'
+                        f'    <boolean name="safetyPaused" value="{str(paused).lower()}" />\n</map>\n')
+        path.chmod(0o660)
+        return path
+
+    def test_round_trip_over_fixed_native_authority_and_inline_core(self):
+        self.controls()
+        saved = self.state/'port'
+        saved.write_bytes(b'39990\n'); saved.chmod(0o600)
+        pending = self.pending_record()
+        result = self.call('reconcile-pending', '37001', extra={
+            'build_profile': 'phone', 'build_serial': 'other', 'SERVICE': '/foreign/service.sh',
+            'ADB_SERVER_SOCKET': 'tcp:foreign:5038', 'HOME': '/foreign',
+            'ADB_VENDOR_KEYS': '/foreign/key', 'ANDROID_USER_HOME': '/foreign',
+            'TABLET_DAEMON_EXPECTED_SERIAL': 'test-serial',
+        })
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        self.assertFalse(pending.exists())
+        self.assertEqual(saved.read_bytes(), b'39990\n')
+        self.assertEqual(self.remote_calls(), ['recover'])
+        mutation = [row['args'][-1] for row in self.rows() if 'service.sh recover' in row['args'][-1]]
+        self.assertEqual(len(mutation), 1)
+        self.assertIn('/system/bin/sh /data/local/tmp/hermes-private-adb/service.sh recover', mutation[0])
+        self.assertNotIn('health-publisher.sh', mutation[0])
+        self.assertFalse((self.state/'native-home').exists())
+        self.assertEqual(self.rows()[0]['args'], ['-L', 'tcp:localhost:5037', 'start-server'])
+        for row in self.rows():
+            self.assertFalse(row['fd9'])
+            self.assertEqual(Path(row['home']).resolve(), self.home)
+            self.assertIsNone(row['keys'])
+        self.assertTrue(all(row['args'][:4] == ['-H', 'localhost', '-P', '5037'] for row in self.rows()[1:]))
+
+    def test_tablet_never_generates_a_missing_key_even_for_explicit_pair(self):
+        self.controls()
+        (self.home/'.android/adbkey').unlink()
+        for verb in ('start', 'pair', 'status'):
+            with self.subTest(verb=verb):
+                self.assertEqual(self.call(verb, '37001').returncode, 2)
+        self.assertEqual(self.rows(), [])
+
+    def test_start_requires_observed_port_before_adb(self):
+        self.controls()
+        saved = self.state/'port'
+        saved.write_bytes(b'37001\n'); saved.chmod(0o600)
+        for args in ((), ('',), ('65536',)):
+            with self.subTest(args=args):
+                self.assertEqual(self.call('start', *args).returncode, 2)
+        self.assertFalse((self.state/'session.lock').exists())
+        self.assertEqual(self.rows(), [])
+
+    def test_malformed_guardian_controls_never_allow_recovery(self):
+        prefs = self.controls()
+        pending = self.pending_record()
+        valid = prefs.read_bytes()
+        for damaged in (valid.replace(b'</map>\n', b'    <unclosed>\n</map>\n'),
+                        valid.replace(b'</map>\n', b'</map>\n<extra />\n')):
+            prefs.write_bytes(damaged)
+            result = self.call('reconcile-pending', '37001')
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(pending.read_bytes(), b'unconfirmed\n')
+        self.assertEqual(self.rows(), [])
+
+    def test_idle_pending_checks_under_lock_and_ignores_saved_port(self):
+        (self.prefix/'bin/adb').unlink()
+        lock_path = self.state/'session.lock'
+        lock_path.touch(mode=0o600)
+        pending = self.pending_record(b'noncanonical\n')
+        (self.state/'port').mkdir()
+        with lock_path.open('rb') as held:
+            subprocess.run(['flock', '-n', str(held.fileno())], check=True, pass_fds=(held.fileno(),))
+            self.assertEqual(self.call('reconcile-pending', '37001').returncode, 1)
+        self.assertEqual(self.call('reconcile-pending', '37001').returncode, 2)
+        pending.unlink()
+        result = self.call('reconcile-pending', '37001')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        self.assertEqual(self.rows(), [])
+
+    def test_running_guard_preserves_replaced_latch_even_with_exact_ack(self):
+        self.controls()
+        pending = self.pending_record()
+        service = self.root/'service.sh'
+        script = service.read_text()
+        service.write_text('cp -p "$FIXTURE_LATCH" "$FIXTURE_LATCH.new" && '
+                           'mv -f "$FIXTURE_LATCH.new" "$FIXTURE_LATCH" || exit 99\n'+script)
+        before = pending.stat()
+        result = self.call('reconcile-pending', '37001', extra={'FIXTURE_LATCH': str(pending)})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.remote_calls(), ['recover'])
+        self.assertEqual(pending.read_bytes(), b'unconfirmed\n')
+        self.assertFalse(os.path.samestat(before, pending.stat()))
+
+    def test_same_shell_wrong_identity_retains_pending(self):
+        self.controls()
+        pending = self.pending_record()
+        (self.root/'inline.uid').write_bytes(b'2000\n\n')
+        self.assertEqual(self.call('reconcile-pending', '37001').returncode, 2)
+        self.assertEqual(self.remote_calls(), [])
+        self.assertEqual(pending.read_bytes(), b'unconfirmed\n')
+
+    def test_recent_stopped_snapshot_and_paused_guardian_do_not_open_native_adb(self):
+        import time
+        self.controls(paused=True)
+        data = dict(version=1, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                    uptime_ms=time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 10_000_000 * 10,
+                    watch_pid=321, child_pid=0, state='stopped')
+        snapshot = self.state/'health.json'
+        snapshot.write_text(json.dumps(data, separators=(',', ':'))+'\n'); snapshot.chmod(0o600)
+        result = self.call('status', '--raw')
+        self.assertEqual((result.returncode, result.stdout), (1, 'health=failed pending=no (heartbeat snapshot)\n'))
+        result = self.call('status')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Automatic recovery is paused.', result.stdout)
+        self.assertEqual(self.call('reconnect').returncode, 2)
+        self.assertFalse((self.state/'session.lock').exists())
+        self.assertEqual(self.rows(), [])
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)

@@ -6,21 +6,31 @@ export HOME=/data/data/com.termux/files/home
 export PREFIX=/data/data/com.termux/files/usr
 export PATH="$PREFIX/bin:/system/bin"
 export LC_ALL=C
+readonly build_profile=phone build_serial=''
 unset ADB_SERVER_SOCKET ANDROID_ADB_SERVER_PORT ADB_VENDOR_KEYS ENV BASH_ENV CDPATH
 unset ANDROID_USER_HOME ANDROID_SDK_HOME ANDROID_SERIAL ADB_TRACE ADB_EMU
 unset LD_PRELOAD LD_LIBRARY_PATH
 ADB="$PREFIX/bin/adb"
 AM="$PREFIX/bin/am"
 STATE="$HOME/.config/tablet-daemon"
-SERVICE=/data/local/tmp/private-adbd/service.sh
-PUBLISHER=/data/local/tmp/private-adbd/health-publisher.sh
+case $build_profile in
+ phone) device_label=phone
+  SERVICE=/data/local/tmp/private-adbd/service.sh
+  PUBLISHER=/data/local/tmp/private-adbd/health-publisher.sh
+  adb_port=5038 ;;
+ tablet) device_label=tablet
+  SERVICE=/data/local/tmp/hermes-private-adb/service.sh
+  PUBLISHER=
+  adb_port=5037 ;;
+esac
 RECOVERY_COMPONENT=com.termux/.app.privateadb.PrivateAdbService
 RECOVERY_ENABLE=com.termux.action.PRIVATE_ADB_AUTOSTART_ENABLE
 RECOVERY_STOP=com.termux.action.PRIVATE_ADB_AUTOSTART_STOP
 fail() { printf 'private-adbd: %s\n' "$*" >&2; exit 2; }
+retry() { printf 'private-adbd: %s\n' "$*" >&2; exit 1; }
 usage() {
  printf '%s\n' 'Daily use:' \
-  'private-adbd status                           # show health on this phone' \
+  "private-adbd status                           # show health on this $device_label" \
   'private-adbd reconnect                        # recover and wait for local health' \
   'private-adbd enable                           # open the recovery confirmation' \
   'private-adbd disable                          # turn off recovery without stopping the service' \
@@ -29,7 +39,7 @@ usage() {
   'private-adbd status <native TLS connection port>  # live shell diagnostic' \
   'private-adbd start|ensure [native TLS connection port]' \
   'private-adbd reconcile-pending <native TLS connection port>  # recover only an existing pending start' \
-  'private-adbd reconcile <connection port>     # read status; ensure publisher; clear pending' \
+  "private-adbd reconcile <connection port>     # read status; ${PUBLISHER:+ensure publisher; }clear pending" \
   'private-adbd pair <native TLS pairing port>   # enter code locally' \
   'Only 127.0.0.1; no port scanning or automatic pairing.'
 }
@@ -37,8 +47,8 @@ cmd=${1:-help}
 case "$cmd" in help|-h|--help) usage; exit 0 ;; start|ensure|status|reconnect|enable|disable|reconcile|reconcile-pending|pair) ;; *) fail 'Unknown command. Run private-adbd help.' ;; esac
 (( $# <= 2 )) || fail 'too many arguments'
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 > 0 && 10#$1 < 65536 )); }
-if [[ $cmd == reconcile-pending ]]; then
- [[ $# == 2 ]] && valid_port "$2" || fail 'reconcile-pending requires one observed native TLS connection port'
+if [[ $cmd == reconcile-pending || ( $build_profile == tablet && $cmd == start ) ]]; then
+ [[ $# == 2 ]] && valid_port "$2" || fail "$cmd requires one observed native TLS connection port"
 fi
 safe_file() {
  [[ ! -L $1 ]] || return 1
@@ -72,7 +82,13 @@ read_health() {
  [[ $boot =~ ^$uuid$ ]] || return 1
  case "$state" in
   healthy) (( watch > 1 && child > 1 )) || return 1 ;;
-  *) (( watch == 0 && child == 0 )) || return 1 ;;
+  *)
+   (( child == 0 )) || return 1
+   # The external phone publisher zeroes both PIDs on terminal states. The
+   # inline tablet producer records the exiting watch's PID with no child.
+   if [[ $build_profile == tablet ]]; then (( watch > 1 )) || return 1
+   else (( watch == 0 )) || return 1
+   fi ;;
  esac
  local current_boot
  IFS= read -r current_boot 2>/dev/null </proc/sys/kernel/random/boot_id && [[ $current_boot =~ ^$uuid$ ]] || return 1
@@ -84,8 +100,27 @@ read_health() {
  else printf 'failed\n'
  fi
 }
+reply_hex() (set -o pipefail; od -An -v -tx1 | tr -d ' \n')
+reply_line() { printf '%s\n' "$1" | reply_hex; }
 read_pending() {
  pending=unknown
+ if [[ $build_profile == tablet ]]; then
+  local file="$STATE/start.pending" before after data expected
+  pending_id=
+  # Only ENOENT (Termux GNU stat, C locale) is a successful absence.
+  if ! before=$(stat -c '%F:%u:%a:%h:%s:%d:%i' -- "$file" 2>&1); then
+   [[ $before != "stat: cannot stat '$file': No such file or directory" ]] || pending=no
+   return 0
+  fi
+  [[ $before == "regular file:$app_uid:600:1:12:"* ]] || return 0
+  # Snapshot exact bytes and inode; never follow symlinks or block on a FIFO.
+  data=$(set -o pipefail; dd if="$file" iflag=nofollow,nonblock bs=13 count=1 status=none 2>/dev/null | reply_hex) || return 0
+  expected=$(reply_line unconfirmed) || return 0
+  after=$(stat -c '%F:%u:%a:%h:%s:%d:%i' -- "$file" 2>/dev/null) || return 0
+  [[ $before == "$after" && $data == "$expected" ]] || return 0
+  pending=yes pending_id=$after
+  return 0
+ fi
  if safe_file "$STATE/start.pending" 600 && [[ -f $STATE/start.pending ]] &&
     cmp -s "$STATE/start.pending" <(printf '%s\n' unconfirmed); then
   pending=yes
@@ -98,9 +133,46 @@ reserve_pending() (
  # An observer must see missing or complete bytes, never our partial write.
  temp=$(mktemp "$STATE/.start.pending.XXXXXX") || exit 1
  trap 'rm -f -- "$temp"' EXIT
- printf '%s\n' unconfirmed >"$temp" &&
-  mv -nT -- "$temp" "$STATE/start.pending" && [[ ! -e $temp ]]
+ printf '%s\n' unconfirmed >"$temp" || exit 1
+ if [[ $build_profile == tablet ]]; then
+  [[ -f $temp ]] && safe_file "$temp" 600 || exit 1
+ fi
+ mv -nT -- "$temp" "$STATE/start.pending" && [[ ! -e $temp ]]
 )
+check_tablet_policy() {
+ local prefs="$app_root/shared_prefs/private_adb_autostart.xml" meta code
+ [[ ! -L shared_prefs && -d shared_prefs && $(stat -c %u shared_prefs) == "$app_uid" ]] || fail 'unsafe guardian preferences directory'
+ if [[ -e $prefs.bak || -L $prefs.bak ]]; then retry 'guardian is updating controls'; fi
+ meta=$(LC_ALL=C stat -c '%u:%g:%a:%h:%s' -- "$prefs" 2>/dev/null) || fail 'cannot verify guardian controls'
+ [[ ! -L $prefs && -f $prefs && $meta =~ ^$app_uid:$app_uid:(600|660):1:[1-9][0-9]{0,4}$ ]] || fail 'unsafe guardian controls'
+ (set -o pipefail
+  dd if="$prefs" iflag=nofollow,nonblock bs=100000 count=1 status=none 2>/dev/null |
+  awk '
+   # Accept the fixed APK producer format, a flat scalar map. Do not
+   # apply absent-boolean defaults to malformed or unknown data.
+   BEGIN { q=sprintf("%c", 39) }
+   /^[[:blank:]]*$/ { next }
+   !phase && !header && ($0 == "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\" ?>" ||
+                        $0 == "<?xml version=" q "1.0" q " encoding=" q "utf-8" q " standalone=" q "yes" q " ?>") {
+    header=1; next
+   }
+   !phase && /^<map>$/ { phase=1; next }
+   phase==1 && /^<\/map>$/ { phase=2; next }
+   phase==1 && (/^[[:blank:]]*<boolean name="(userStopped|safetyPaused)" value="false" \/>$/ ||
+    /^[[:blank:]]*<string name="phase">[a-z_]+<\/string>$/ ||
+    /^[[:blank:]]*<string name="retryBoot">[0-9a-f-]+<\/string>$/ ||
+    /^[[:blank:]]*<int name="(failures|lastCandidatePort|attempts)" value="[0-9]+" \/>$/ ||
+    /^[[:blank:]]*<long name="(phaseElapsedMs|nextAttemptElapsedMs)" value="[0-9]+" \/>$/) {
+    split($0, fields, "\""); if (seen[fields[2]]++) bad=1
+    next
+   }
+   { bad=1 }
+   END { exit !(phase==2 && !bad) }
+  ' 2>/dev/null
+ ); code=$?
+ if [[ -e $prefs.bak || -L $prefs.bak ]]; then retry 'guardian is updating controls'; fi
+ [[ $code == 0 ]] || fail 'guardian stopped, safety-paused, or controls unreadable'
+}
 observe_local() {
  health=$(read_health) || health=unavailable
  read_pending
@@ -108,7 +180,7 @@ observe_local() {
 print_status() {
  local message retry
  case $health in
-  healthy) message=${1:-'Private ADB is healthy on this phone.'} ;;
+  healthy) message=${1:-"Private ADB is healthy on this $device_label."} ;;
   failed) message='Private ADB did not pass its local check.' ;;
   stale) message='Private ADB has not reported its status recently.' ;;
   *) message='Private ADB status is unavailable.' ;;
@@ -236,7 +308,7 @@ request_recovery() {
  local started now previous_guardian_sample retry request_confirmed=yes
  if [[ $pending == unknown ]]; then pending_hint; return 2; fi
  if [[ $health == healthy && $pending == no ]]; then
-  print_status 'Private ADB is already healthy on this phone.'
+  print_status "Private ADB is already healthy on this $device_label."
   return 0
  fi
  read_guardian
@@ -252,7 +324,7 @@ request_recovery() {
  # This requests its idempotent service start, never Enable or a native dispatch.
  # A lost acknowledgement does not mean Android rejected the request.
  timeout 5 "$AM" startservice --user 0 -n "$RECOVERY_COMPONENT" >/dev/null 2>&1 || request_confirmed=no
- if [[ -t 2 ]]; then printf '%s\n' 'Waiting for this phone to recover (about 75 seconds at most)...' >&2; fi
+ if [[ -t 2 ]]; then printf '%s\n' "Waiting for this $device_label to recover (about 75 seconds at most)..." >&2; fi
  # Leave the guardian in charge of the recovery window and its backoff.
  while :; do
   observe_local
@@ -266,7 +338,7 @@ request_recovery() {
   now=$(boot_clock_ms) || break
   if [[ $guardian_phase == waiting_wifi && -n $guardian_sample && $guardian_sample != "$previous_guardian_sample" ]] &&
      (( guardian_sample >= started && guardian_sample <= now )); then
-   printf '%s\n' 'Connect this phone to Wi-Fi, then run private-adbd reconnect again.' >&2
+   printf '%s\n' "Connect this $device_label to Wi-Fi, then run private-adbd reconnect again." >&2
    return 1
   fi
   (( now >= started && now - started < 75000 )) || break
@@ -284,16 +356,31 @@ request_recovery() {
  fi
  return 1
 }
+require_adb() {
+ [[ -x $ADB ]] && return 0
+ [[ $build_profile != tablet ]] || retry 'install Termux android-tools first'
+ fail 'install Termux android-tools first'
+}
 local_command=0
 case "$cmd:$#:${2-}" in
  status:1:|status:2:--raw|reconnect:1:|enable:1:|disable:1:) local_command=1 ;;
  reconnect:*|enable:*|disable:*) fail "Run private-adbd $cmd without arguments." ;;
  reconcile-pending:*) ;; # The idle path must not require the native client.
- *) [[ -x $ADB ]] || fail 'install Termux android-tools first' ;;
+ *) require_adb ;;
 esac
 app_uid=$(id -u) || fail 'app UID unavailable'
 cd /data/data/com.termux || fail 'app root unavailable'
 app_root=$(pwd -P) || exit 2
+if [[ $build_profile == tablet ]]; then
+ # Android can present the same fixed app storage under either spelling.
+ case $app_root in
+  /data/data/com.termux|/data/user/0/com.termux) ;;
+  *) fail 'unexpected physical app root' ;;
+ esac
+ for part in files/home files/home/.config; do
+  [[ $(stat -c '%u:%a' "$part") == "$app_uid:700" ]] || fail 'unsafe app directory mode'
+ done
+fi
 for part in files files/home files/home/.config files/home/.config/tablet-daemon; do
  [[ ! -L $part && -d $part ]] && [[ $(stat -c %u "$part") == "$app_uid" ]] || fail 'unsafe app directory'
 done
@@ -313,18 +400,29 @@ if (( local_command )); then
  fi
  [[ $health == healthy ]]; exit $?
 fi
-safe_file "$STATE/device.serial" 600 && [[ -f $STATE/device.serial ]] || fail 'missing or unsafe device.serial'
-IFS= read -r SERIAL <"$STATE/device.serial" || fail 'serial must be newline-terminated'
-[[ $SERIAL =~ ^[A-Za-z0-9._-]{1,128}$ ]] || fail 'invalid serial data'
-# read discards NUL; validate the complete file, including a suffix after LF.
-cmp -s "$STATE/device.serial" <(printf '%s\n' "$SERIAL") || fail 'noncanonical serial bytes'
+if [[ $build_profile == tablet ]]; then
+ SERIAL=$build_serial
+ [[ $SERIAL =~ ^[A-Za-z0-9._-]{1,128}$ ]] || fail 'invalid built-in serial'
+else
+ safe_file "$STATE/device.serial" 600 && [[ -f $STATE/device.serial ]] || fail 'missing or unsafe device.serial'
+ IFS= read -r SERIAL <"$STATE/device.serial" || fail 'serial must be newline-terminated'
+ [[ $SERIAL =~ ^[A-Za-z0-9._-]{1,128}$ ]] || fail 'invalid serial data'
+ # read discards NUL; validate the complete file, including a suffix after LF.
+ cmp -s "$STATE/device.serial" <(printf '%s\n' "$SERIAL") || fail 'noncanonical serial bytes'
+fi
 [[ -z ${TABLET_DAEMON_EXPECTED_SERIAL:-} || $TABLET_DAEMON_EXPECTED_SERIAL == "$SERIAL" ]] || fail 'app/config identity mismatch'
 for name in session.lock port start.pending; do
  [[ $cmd == reconcile-pending && $name == start.pending ]] && continue
+ if [[ $build_profile == tablet ]]; then
+  [[ $name == start.pending || ( $cmd == reconcile-pending && $name == port ) ]] && continue
+ fi
  safe_file "$STATE/$name" 600 || fail 'unsafe wrapper state'
 done
 exec 9>>"$STATE/session.lock" || { printf '%s\n' 'private-adbd: cannot open session lock' >&2; exit 1; }
 flock -n 9 || { printf '%s\n' 'private-adbd: another command is running' >&2; exit 1; }
+if [[ $build_profile == tablet ]]; then
+ [[ -f $STATE/session.lock ]] && safe_file "$STATE/session.lock" 600 || fail 'unsafe session lock'
+fi
 read_pending
 case $cmd in
  start|ensure|reconcile) [[ $pending != unknown ]] || fail 'unknown pending state' ;;
@@ -333,24 +431,43 @@ case $cmd in
   # dispatch, and an absent latch is success without entering the ADB path.
   case $pending in
    no) exit 0 ;;
-   yes) [[ -x $ADB ]] || fail 'install Termux android-tools first' ;;
+   yes) require_adb ;;
    *) fail 'unknown pending state' ;;
   esac ;;
 esac
-# This dedicated local server has its own native-only key and default key HOME.
+owned_pending=
+if [[ $build_profile == tablet ]]; then
+ [[ $pending != unknown ]] || fail 'unknown pending state'
+ owned_pending=$pending_id
+ case $cmd in start|ensure|reconcile-pending) check_tablet_policy ;; esac
+fi
+# The phone's dedicated local server has its own native-only key and default key HOME.
 # Never copy this public key into private-adbd/authorized_keys.
-NATIVE_HOME="$STATE/native-home"
-for dir in "$NATIVE_HOME" "$NATIVE_HOME/.android"; do
- [[ ! -L $dir ]] || fail 'unsafe native key directory'
- if [[ $pending == yes && $cmd != pair ]]; then
-  [[ -d $dir ]] || fail 'missing existing native key directory; pending retained'
- fi
- [[ -e $dir ]] || mkdir "$dir" || fail 'cannot provision native key directory'
- [[ -d $dir && $(stat -c '%u:%a' "$dir") == "$app_uid:700" ]] || fail 'unsafe native key directory'
-done
-KEY="$NATIVE_HOME/.android/adbkey"
-for file in "$KEY" "$KEY.pub"; do safe_file "$file" 600 || fail 'unsafe native key'; done
-export ADB_VENDOR_KEYS="$KEY"
+if [[ $build_profile == phone ]]; then
+ NATIVE_HOME="$STATE/native-home"
+ for dir in "$NATIVE_HOME" "$NATIVE_HOME/.android"; do
+  [[ ! -L $dir ]] || fail 'unsafe native key directory'
+  if [[ $pending == yes && $cmd != pair ]]; then
+   [[ -d $dir ]] || fail 'missing existing native key directory; pending retained'
+  fi
+  [[ -e $dir ]] || mkdir "$dir" || fail 'cannot provision native key directory'
+  [[ -d $dir && $(stat -c '%u:%a' "$dir") == "$app_uid:700" ]] || fail 'unsafe native key directory'
+ done
+ KEY="$NATIVE_HOME/.android/adbkey"
+ for file in "$KEY" "$KEY.pub"; do safe_file "$file" 600 || fail 'unsafe native key'; done
+ export ADB_VENDOR_KEYS="$KEY"
+else
+ NATIVE_HOME=$HOME
+ dir="$NATIVE_HOME/.android"
+ [[ ! -L $dir && -d $dir && $(stat -c '%u:%a' "$dir") == "$app_uid:700" ]] || fail 'missing or unsafe existing native key directory'
+ KEY="$dir/adbkey"
+ # Even explicit pairing is only supported with the existing tablet key.
+ for file in "$KEY" "$KEY.pub"; do
+  safe_file "$file" 600 && [[ -f $file && -s $file ]] || fail 'missing or unsafe existing native key'
+ done
+fi
+# These controls apply to a newly spawned server. Do not reconfigure or kill
+# an existing server; the selected IPC endpoint is an installation prerequisite.
 export ADB_MDNS_AUTO_CONNECT=0
 export ADB_LOCAL_TRANSPORT_MAX_PORT=0
 # Explicitly close the wrapper lock for EVERY adb child, including server spawn.
@@ -358,15 +475,17 @@ adb_call() {
  local seconds=$1; shift
  HOME="$NATIVE_HOME" timeout "$seconds" "$ADB" "$@" 9>&-
 }
-adb_local() { local seconds=$1; shift; adb_call "$seconds" -H localhost -P 5038 "$@"; }
-if [[ ! -f $KEY ]]; then
+adb_local() { local seconds=$1; shift; adb_call "$seconds" -H localhost -P "$adb_port" "$@"; }
+if [[ $build_profile == phone && ! -f $KEY ]]; then
  [[ $pending != yes || $cmd == pair ]] || fail 'missing existing native key; pending retained'
  [[ ! -e $KEY.pub ]] || fail 'orphan native public key; repair manually'
  adb_call 5 keygen "$KEY" >/dev/null 2>&1 || fail 'native key generation failed'
 fi
-safe_file "$KEY" 600 && [[ -s $KEY ]] || fail 'unsafe generated native key'
-safe_file "$KEY.pub" 600 && [[ -s $KEY.pub ]] || fail 'unsafe generated native public key'
-adb_call 5 -L tcp:localhost:5038 start-server >/dev/null 2>&1 || { printf '%s\n' 'private-adbd: local ADB server unavailable' >&2; exit 1; }
+if [[ $build_profile == phone ]]; then
+ safe_file "$KEY" 600 && [[ -s $KEY ]] || fail 'unsafe generated native key'
+ safe_file "$KEY.pub" 600 && [[ -s $KEY.pub ]] || fail 'unsafe generated native public key'
+fi
+adb_call 5 -L "tcp:localhost:$adb_port" start-server >/dev/null 2>&1 || { printf '%s\n' 'private-adbd: local ADB server unavailable' >&2; exit 1; }
 if [[ $cmd == pair ]]; then
  [[ $# == 2 ]] && valid_port "$2" || fail 'pair requires one pairing port'
  printf '%s\n' 'Enter the Android pairing code here, never in chat.'
@@ -387,8 +506,6 @@ state=$(adb_local 3 -t "$transport" get-state 2>/dev/null) || exit 1
 [[ $state == device ]] || exit 1
 # Raw -T requires shell-v2. Keep its exit status separate from stdout and
 # compare bytes (Bash command substitutions discard NUL and final LF).
-reply_hex() (set -o pipefail; od -An -v -tx1 | tr -d ' \n')
-reply_line() { printf '%s\n' "$1" | reply_hex; }
 shell_reply() {
  local seconds=$1; shift
  local -a codes
@@ -429,18 +546,36 @@ if [ \"\$native_serial\" != '$SERIAL
 .' ] || [ \"\$native_uid\" != '2000
 .' ]; then printf '%s\n' '$refusal'; exit 2; fi
 "
+publisher_reconcile= publisher_recover=
+if [[ -n $PUBLISHER ]]; then
+ publisher_reconcile="/system/bin/sh $PUBLISHER ensure >/dev/null && "
+ publisher_recover="/system/bin/sh $PUBLISHER ensure >/dev/null || exit 1; "
+fi
 if [[ $cmd == reconcile ]]; then
  # Explicit operator action: no daemon start, only exact status + publisher.
  live_status || fail 'reconciliation unconfirmed; pending retained'
- response=$(shell_reply 12 "$identity_guard/system/bin/sh $SERVICE status >/dev/null && /system/bin/sh $PUBLISHER ensure >/dev/null && printf '%s\n' '$complete' && exit $ack")
+ response=$(shell_reply 12 "$identity_guard/system/bin/sh $SERVICE status >/dev/null && ${publisher_reconcile}printf '%s\n' '$complete' && exit $ack")
  [[ $? == "$ack" && $response == "$confirmed" ]] || fail 'reconciliation unconfirmed; pending retained'
 else
  # Reserve once, before dispatch. Later attempts can only run the same guard,
  # never replay a bare start or replace an existing unconfirmed record.
  if [[ $pending == no && ( $cmd == start || $cmd == ensure ) ]]; then
-  reserve_pending || fail 'cannot reserve start dispatch'
+  if ! reserve_pending; then
+   [[ $build_profile != tablet ]] || retry 'cannot reserve start dispatch'
+   fail 'cannot reserve start dispatch'
+  fi
+  if [[ $build_profile == tablet ]]; then
+   read_pending
+   [[ $pending == yes ]] || fail 'cannot verify reserved start dispatch'
+   owned_pending=$pending_id
+  fi
  fi
- response=$(shell_reply 30 "$identity_guard/system/bin/sh $SERVICE recover && { /system/bin/sh $PUBLISHER ensure >/dev/null || exit 1; printf '%s\n' '$complete' && exit $ack; }")
+ if [[ $build_profile == tablet ]]; then
+  read_pending
+  [[ $pending == yes && $pending_id == "$owned_pending" ]] || fail 'pending state changed before recovery'
+  check_tablet_policy
+ fi
+ response=$(shell_reply 30 "$identity_guard/system/bin/sh $SERVICE recover && { ${publisher_recover}printf '%s\n' '$complete' && exit $ack; }")
  result=$?
  if [[ $result == 2 && $response == "$refused" ]]; then fail 'recovery guard refused; pending retained'; fi
  if [[ $result != "$ack" || $response != "$confirmed" ]]; then
@@ -449,6 +584,9 @@ else
  fi
 fi
 read_pending
+if [[ $build_profile == tablet && $pending_id != "$owned_pending" ]]; then
+ fail 'pending state changed during dispatch'
+fi
 if [[ $cmd == reconcile && $pending == no ]]; then exit 0; fi
 [[ $pending == yes ]] || fail 'pending state changed during dispatch'
 rm -f "$STATE/start.pending" || fail 'cannot clear confirmed dispatch'

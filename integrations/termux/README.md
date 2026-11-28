@@ -1,7 +1,8 @@
 # Optional integration with the existing Termux fork guardian
 
-The base integration adds **two scripts**, not an APK, permission bypass, boot hook,
-or a second daemon supervisor. It requires the existing debuggable `com.termux` fork with
+The base integration adds a CLI and, for the phone profile, a separate health
+publisher. It adds no APK, permission bypass, boot hook, or daemon supervisor.
+It requires the existing debuggable `com.termux` fork with
 `PrivateAdbService`/`AutostartConfig` (the same APK on every participating device).
 Recovery after a watch PID is reused requires the updated
 [`lifecycle/service.sh`](../../lifecycle/service.sh). To replace it, use the
@@ -29,18 +30,45 @@ acceptance claim.
 
 ## Fixed installation contract
 
+### Select the wrapper before deployment
+
+`private-adbd` is the shared Bash source and the ready-to-install phone wrapper.
+To build the tablet wrapper offline, use Python 3 and the tablet's already
+verified, canonical serial record. Keep the serial record and generated wrapper
+outside the checkout; a generated tablet wrapper contains its deployment serial.
+The host command creates a new file, never overwrites one, and does not run ADB:
+
+```sh
+python3 integrations/termux/build-wrapper.py tablet "$PRIVATE_OUT/private-adbd" \
+  --serial-file "$PRIVATE_INPUT/device.serial"
+```
+
+| Profile | Existing shell core | Heartbeat | Termux native ADB |
+| --- | --- | --- | --- |
+| Phone (default source) | `/data/local/tmp/private-adbd/service.sh` | Independent `health-publisher.sh` | localhost:5038, `.config/tablet-daemon/native-home/.android` |
+| Tablet (generated) | `/data/local/tmp/hermes-private-adb/service.sh` | Existing inline core writer | localhost:5037, `$HOME/.android`; pre-existing keys required |
+
+Both go at the same fixed APK manager path below. Neither CLI arguments nor
+environment variables select a profile, service path, ADB port or key HOME.
+The tablet's built-in serial must match the existing core and app config; use
+the tablet's original serial, not the phone's. It does not need a new on-device
+`device.serial` file. The tablet keeps its guarded core unchanged and must not
+be given the phone's publisher, port or native key directory. Keep any legacy
+tablet aliases outside this CLI until their callers have been reviewed.
+
 | File | Owner | Mode |
 | --- | --- | --- |
-| `/data/local/tmp/private-adbd/health-publisher.sh` | shell UID 2000 | 0700 |
+| `/data/local/tmp/private-adbd/health-publisher.sh` (phone only) | shell UID 2000 | 0700 |
 | `/data/data/com.termux/files/usr/bin/private-adbd` | existing Termux app UID | 0700 |
 | `/data/data/com.termux/files/home/.config/tablet-daemon` | Termux app UID | 0700 directory |
-| `device.serial`, `autostart.json` under that directory | Termux app UID | 0600 |
-| `health.json` (created by publisher through run-as) | Termux app UID | 0600 |
+| `device.serial` (phone), `autostart.json` (both) under that directory | Termux app UID | 0600 |
+| `health.json` (created by the profile's health writer) | Termux app UID | 0600 |
 
 The base directory must already be shell-owned 0700, containing the reviewed
-`service.sh`, daemon, authorized keys and canonical 0600 `service.serial`.
+`service.sh`, daemon and authorized keys. The phone core uses canonical 0600
+`service.serial`; preserve the tablet core's existing fixed serial binding.
 
-Provision `device.serial` as **required data**, copied from that deployment's
+For the phone, provision `device.serial` as **required data**, copied from that deployment's
 canonical identity, not a command, environment fallback or public default. It
 must contain exactly one nonempty ASCII `[A-Za-z0-9._-]{1,128}` serial plus LF,
 with no NUL, CR or trailing bytes. Use the **same value** in `service.serial` and
@@ -67,7 +95,7 @@ An older APK hardcoded to the old command cannot use this rename. Deploy the
 matching APK and configuration together; no old-command alias is provided.
 
 The state directory **intentionally remains `.config/tablet-daemon`**. Preserve
-its existing `native-home` keys/pairing, `device.serial`, `autostart.json`,
+the profile's existing keys/pairing, serial configuration, `autostart.json`,
 `health.json`, `session.lock`, `port` and `start.pending`; do not migrate or
 reset them for a CLI upgrade. `TABLET_DAEMON_EXPECTED_SERIAL`, the
 configuration and heartbeat formats, and `PrivateAdbService` remain unchanged.
@@ -77,8 +105,11 @@ remove it from an older tablet setup that still uses it.
 Within `autostart.json`, update only `managerPath` to the new command path;
 retain the existing identity, enabled setting and heartbeat path.
 
-For guarded pending recovery, update `service.sh` **first**, then the Termux
-wrapper, then the guardian APK. Keep recovery disabled during the upgrade.
+When introducing guarded pending recovery to an older phone, update
+`service.sh` **first**, then the Termux wrapper, then the guardian APK. Keep
+recovery disabled during the upgrade. On a tablet already running the guarded
+inline core and pending-aware APK, this change replaces only the CLI; verify
+those prerequisites and preserve the existing core, APK and native authority.
 The new manager still supports the prior wrapper's `start` and `status`. A
 new wrapper with an old manager retains pending and returns retryable (there
 is no fallback to `start`). For a healthy heartbeat with a possibly pending
@@ -119,11 +150,11 @@ These are deployment instructions, not an installer that runs an application:
 4. Copy bytes to an exclusively created same-directory temporary file owned
    by the destination UID; set its final mode, verify its hash, then atomically
    rename it. Remove only a temporary file that this installation created.
-   Do not overwrite a running publisher for upgrades: first disable guardian,
-   then use the publisher's identity-checked `stop` command below.
-5. Copy required serial/config as **data**; never source/eval them. Provision
-   the app-owned directory before calling the publisher. No code is installed
-   by the health publisher itself.
+   On the phone, do not overwrite a running publisher: first disable the
+   guardian, then use the publisher's identity-checked `stop` command below.
+5. Copy required serial/config as **data**; never source/eval them. The
+   app-owned directory must already exist with safe permissions. On the tablet,
+   neither stage nor launch a separate publisher.
 6. Parent deployment must later grant the existing fork's declared
    `android.permission.WRITE_SECURE_SETTINGS` and approve its battery exemption.
    This integration does not grant either or modify app preferences silently.
@@ -133,7 +164,7 @@ These are deployment instructions, not an installer that runs an application:
 For daily use, no system Wireless debugging port is needed:
 
 ```sh
-private-adbd status       # health on this phone and any recovery blocker
+private-adbd status       # local health and any recovery blocker
 private-adbd reconnect    # recover and wait for confirmation
 private-adbd enable       # open the confirmation to allow automatic recovery
 private-adbd disable      # stop automatic recovery, not the running service
@@ -181,16 +212,17 @@ private-adbd status "$TLS_CONNECTION_PORT"
 private-adbd ensure
 ```
 
-`start` and `ensure` have the same noninteractive, bounded behavior. The APK
-calls `private-adbd start <NSD-observed TLS port>`; no new discovery logic lives
-here. Only `127.0.0.1` is contacted. Manual ports must come from the device's
+`start` and `ensure` are noninteractive and bounded. The APK always calls
+`private-adbd start <NSD-observed TLS port>`; the tablet refuses `start`
+without an explicit valid port. `ensure` may use a saved port. No new discovery
+logic lives here. Only `127.0.0.1` is contacted. Manual ports must come from the device's
 native **TLS** Wireless debugging UI, not a legacy TCP listener. The wrapper
 never enables a listener, sets `adb tcpip`, scans ports, or changes network/key
 policy. Native TLS recovery is Wi-Fi-dependent in the existing guardian;
 cellular-only continuity/recovery remains a separate real-device acceptance
 question, not something host fixtures prove.
 
-The wrapper uses its own loopback ADB server (`tcp:localhost:5038`, not a shared
+The phone wrapper uses its own loopback ADB server (`tcp:localhost:5038`, not a shared
 5037 server), disables mDNS auto-connect/emulator range auto-connect in its
 launch environment, and uses a dedicated key under
 `.config/tablet-daemon/native-home/.android/adbkey`. Inherited HOME/key/server
@@ -202,12 +234,23 @@ no-auto-connect settings; the host tests verify argv/environment, not its
 network implementation. Do not reuse an unverified pre-existing 5038 server.
 Every ADB invocation closes the wrapper's flock FD 9 before execution.
 
+The tablet uses its existing Termux native server on `tcp:localhost:5037` and
+the native default key under the fixed Termux `$HOME/.android`, with no vendor
+key override. The wrapper requires the existing nonempty, private key and
+public-key files even for explicit `pair`. It never provisions replacement
+keys or automatically pairs. Verify independently that any existing listener
+on 5037 is the expected Termux server using that key HOME; local key metadata
+does not authenticate the process listening on a TCP port. Do not deploy or
+run this profile against an unknown listener. An authorized host-side ADB
+connection does not establish on-device TLS readiness.
+
 Before any remote control, `ro.serialno` must match the required app-private
 serial and `id -u` must be exactly 2000. ADB transport ID pins those probes and
 the dispatch to the same connected transport; a replacement at the same port
 requires new probes. The dispatch rechecks both identities in the mutating
-shell itself before calling `service.sh recover`, then `health-publisher.sh ensure`
-only if the guard succeeds. The native TLS port still comes from the trusted
+shell itself before calling `service.sh recover`. The phone then runs
+`health-publisher.sh ensure` only if the guard succeeds; the tablet has no
+separate publisher. The native TLS port still comes from the trusted
 guardian or Android Wireless debugging UI, not from ADB's generic online state.
 Recovery never issues plain `start`, `stop`, or `restart`. An exact
 healthy daemon is left running; only the manager's exact stopped check can
@@ -217,8 +260,9 @@ A 0600 `start.pending` file containing exactly `unconfirmed` plus LF is
 published atomically before dispatch. It survives wrapper kill, timeout or an
 uncertain response. A retry reuses the existing paired key and runs the
 same guard. Pending is cleared only on the exact `private-adbd-recover-v1:complete`
-line and its matching shell-v2 terminal status, after successful manager and
-publisher results. This is not a journal/fsync guarantee across power loss.
+line and its matching shell-v2 terminal status, after the successful manager
+result and, on the phone, a successful publisher result. This is not a
+journal/fsync guarantee across power loss.
 
 For `start` and `ensure`, wrapper exit 0 means confirmed completion. Exit 1 is
 retryable: busy or transitional state, transport errors, timeouts, or any unconfirmed command or
@@ -246,14 +290,14 @@ private-adbd status "$TLS_CONNECTION_PORT"
 private-adbd reconcile "$TLS_CONNECTION_PORT"
 ```
 
-`reconcile` runs only `service.sh status` followed by `health-publisher.sh ensure`
-and clears pending only on confirmed success. If status is stopped, failed or
+`reconcile` runs only `service.sh status` (then `health-publisher.sh ensure` on
+the phone) and clears pending only on confirmed success. If status is stopped, failed or
 unknown, pending remains; diagnose the base service through its own reviewed
 CLI. Do not delete the pending record. To clear `safetyPaused` or `userStopped`,
 use the fork's existing Enable confirmation; reconciliation does not silently
 re-enable its guardian.
 
-## Independent shell-owned publisher
+## Independent shell-owned publisher (phone only)
 
 From an already authorized UID-2000 shell, always use the fixed absolute path:
 
