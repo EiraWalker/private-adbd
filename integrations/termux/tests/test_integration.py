@@ -469,11 +469,14 @@ elif 'shell' in args:
         text=text.replace('export PATH="$PREFIX/bin:/system/bin"','export PATH="$PREFIX/bin:/usr/bin:/bin"')
         self.script.write_text(text)
 
-    def call(self,*args,extra=None):
+    def call(self,*args,extra=None,close_stderr=False):
         env=dict(os.environ)
         env.pop('TABLET_DAEMON_EXPECTED_SERIAL',None)
         if extra: env.update(extra)
-        return subprocess.run(['/bin/bash',str(self.script),*args],capture_output=True,text=True,env=env,timeout=10)
+        command=['/bin/bash',str(self.script),*args]
+        if close_stderr:
+            command=['/bin/bash','-c','exec "$@" 2>&-','_',*command]
+        return subprocess.run(command,capture_output=True,text=True,env=env,timeout=10)
 
     def rows(self):
         return [json.loads(line) for line in self.adblog.read_text().splitlines()] if self.adblog.exists() else []
@@ -561,5 +564,256 @@ elif 'shell' in args:
                 self.assertEqual(sum('service.sh start' in a for row in self.rows() for a in row['args']),1)
                 self.assertEqual(self.call('reconcile','37001').returncode,0)
                 self.adblog.unlink()
+
+    @staticmethod
+    def boot_ms():
+        import time
+        return getattr(time, 'clock_gettime_ns')(getattr(time, 'CLOCK_BOOTTIME')) // 10_000_000 * 10
+
+    def heartbeat(self, *, state='healthy', boot=None, sample=None):
+        if boot is None:
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        if sample is None:
+            sample = self.boot_ms()
+        watch, child = (321, 654) if state == 'healthy' else (0, 0)
+        path = self.state/'health.json'
+        path.write_text(json.dumps(dict(version=1, boot_id=boot, uptime_ms=sample,
+                                        watch_pid=watch, child_pid=child, state=state),
+                                   separators=(',', ':')) + '\n')
+        path.chmod(0o600)
+        return path
+
+    def guardian_state(self, *, phase='healthy', stopped=False, paused=False, sample=None):
+        if sample is None:
+            sample = self.boot_ms()
+        prefs = self.app/'shared_prefs'
+        prefs.mkdir(mode=0o771, exist_ok=True)
+        path = prefs/'private_adb_autostart.xml'
+        path.write_text(f'<?xml version="1.0" encoding="utf-8" standalone="yes" ?>\n<map>\n'
+                        f'    <string name="phase">{phase}</string>\n'
+                        f'    <boolean name="userStopped" value="{str(stopped).lower()}" />\n'
+                        f'    <boolean name="safetyPaused" value="{str(paused).lower()}" />\n'
+                        f'    <long name="phaseElapsedMs" value="{sample}" />\n</map>\n')
+        path.chmod(0o660)
+        return path
+
+    def test_enable_opens_the_existing_confirmation_without_changing_preferences(self):
+        import shlex
+        prefs = self.guardian_state(phase='safety_paused', paused=True)
+        previous = prefs.read_bytes()
+        called = self.root/'am.args'
+        am = self.prefix/'bin/am'
+        am.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {shlex.quote(str(called))}\n'
+                      'echo internal-launcher-output\n')
+        am.chmod(0o700)
+        result = self.call('enable')
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, 'Confirm Enable in Termux to turn on automatic recovery.\n', ''))
+        self.assertEqual(called.read_text().splitlines(), ['start', '--user', '0', '-n',
+                         'com.termux/.app.TermuxActivity', '-a', 'com.termux.action.PRIVATE_ADB_AUTOSTART_ENABLE'])
+        self.assertEqual(prefs.read_bytes(), previous)
+        self.assertEqual(self.rows(), [])
+
+    def test_enable_does_not_treat_saved_healthy_state_as_active_recovery(self):
+        import shlex
+        self.heartbeat()
+        prefs = self.guardian_state(phase='healthy')
+        before = prefs.read_bytes()
+        called = self.root/'am.args'
+        am = self.prefix/'bin/am'
+        am.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {shlex.quote(str(called))}\n')
+        am.chmod(0o700)
+        result = self.call('enable')
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, 'Confirm Enable in Termux to turn on automatic recovery.\n', ''))
+        self.assertEqual(called.read_text().splitlines(), ['start', '--user', '0', '-n',
+                         'com.termux/.app.TermuxActivity', '-a', 'com.termux.action.PRIVATE_ADB_AUTOSTART_ENABLE'])
+        self.assertEqual(prefs.read_bytes(), before)
+
+    def test_disable_verifies_the_stop_flag_without_touching_the_daemon_or_local_health(self):
+        import shlex
+        healthy = self.heartbeat()
+        before = healthy.read_bytes()
+        next_prefs = self.root/'stop-prefs.xml'
+        self.guardian_state(phase='user_stopped', stopped=True).rename(next_prefs)
+        prefs = self.guardian_state()
+        called = self.root/'am.args'
+        am = self.prefix/'bin/am'
+        am.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {shlex.quote(str(called))}\n'
+                      f'mv {shlex.quote(str(next_prefs))} {shlex.quote(str(prefs))}\n')
+        am.chmod(0o700)
+        result = self.call('disable')
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, 'Automatic recovery is off. The current Private ADB service was not stopped.\n', ''))
+        self.assertIn('value="true"', prefs.read_text())
+        again = self.call('disable')
+        self.assertEqual((again.returncode, again.stdout, again.stderr), (0, 'Automatic recovery is already off.\n', ''))
+        self.assertEqual(called.read_text().splitlines(), ['startservice', '--user', '0', '-n',
+                         'com.termux/.app.privateadb.PrivateAdbService', '-a', 'com.termux.action.PRIVATE_ADB_AUTOSTART_STOP'])
+        self.assertEqual(healthy.read_bytes(), before)
+        self.assertEqual(self.rows(), [])
+
+    def test_reconnect_explains_pause_without_starting_or_enabling_guardian(self):
+        import shlex
+        self.heartbeat(state='failure')
+        prefs = self.guardian_state(phase='safety_paused', paused=True)
+        previous = prefs.read_bytes()
+        called = self.root/'guardian-called'
+        guardian = self.prefix/'bin/am'
+        guardian.write_text(f'#!/bin/sh\nprintf called > {shlex.quote(str(called))}\nexit 99\n')
+        guardian.chmod(0o700)
+        for closed in (False, True):
+            with self.subTest(stderr_closed=closed):
+                result = self.call('reconnect', close_stderr=closed)
+                self.assertEqual((result.returncode, result.stdout), (2, ''))
+                self.assertEqual(result.stderr, '' if closed else 'Automatic recovery is paused. Run private-adbd enable and confirm in Termux.\n')
+                self.assertFalse(called.exists())
+                self.assertEqual(prefs.read_bytes(), previous)
+                self.assertEqual(self.rows(), [])
+
+    def test_reconnect_distinguishes_healthy_service_from_paused_recovery(self):
+        self.heartbeat()
+        self.guardian_state(phase='safety_paused', paused=True)
+        result = self.call('reconnect')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(result.stdout, 'Private ADB is already healthy on this phone. Automatic recovery is paused.\n')
+        self.assertEqual(self.rows(), [])
+
+    def test_reconnect_does_not_report_success_if_start_is_still_unconfirmed(self):
+        import shlex
+        next_prefs = self.root/'next-prefs.xml'
+        self.guardian_state(phase='safety_paused', paused=True).rename(next_prefs)
+        active_prefs = self.guardian_state(phase='discovering')
+        next_health = self.root/'next-health.json'
+        self.heartbeat().rename(next_health)
+        self.heartbeat(state='failure')
+        pending = self.state/'start.pending'
+        guardian = self.prefix/'bin/am'
+        guardian.write_text(f'#!/bin/sh\numask 077\nprintf "unconfirmed\\n" > {shlex.quote(str(pending))}\n'
+                            f'mv {shlex.quote(str(next_health))} {shlex.quote(str(self.state / "health.json"))}\n'
+                            f'mv {shlex.quote(str(next_prefs))} {shlex.quote(str(active_prefs))}\n')
+        guardian.chmod(0o700)
+        result = self.call('reconnect')
+        self.assertEqual((result.returncode, result.stdout), (2, ''))
+        self.assertEqual(result.stderr, 'The last start is unconfirmed. Verify the service over USB, then follow the private-adbd reconcile procedure.\n')
+        self.assertEqual(pending.read_text(), 'unconfirmed\n')
+        self.assertEqual(self.rows(), [])
+
+    def test_reconnect_gives_one_wifi_instruction_after_new_guardian_observation(self):
+        import shlex
+        import sys
+        self.heartbeat(state='failure')
+        next_prefs = self.root/'next-prefs.xml'
+        self.guardian_state(phase='waiting_wifi', sample=0).rename(next_prefs)
+        prefs = self.guardian_state(phase='discovering')
+        update = ('import sys,time\nfrom pathlib import Path\n'
+                  'time.sleep(0.1)\n'
+                  'now=time.clock_gettime_ns(time.CLOCK_BOOTTIME)//1_000_000\n'
+                  'p=Path(sys.argv[1]); p.write_text(p.read_text().replace(\'PhaseMarker\',str(now))); p.replace(sys.argv[2])')
+        next_prefs.write_text(next_prefs.read_text().replace('name="phaseElapsedMs" value="0"', 'name="phaseElapsedMs" value="PhaseMarker"'))
+        guardian = self.prefix/'bin/am'
+        cmd = shlex.join([sys.executable, '-c', update, str(next_prefs), str(prefs)])
+        guardian.write_text(f'#!/bin/sh\nexec {cmd}\n')
+        guardian.chmod(0o700)
+        result = self.call('reconnect')
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertEqual(result.stderr, 'Connect this phone to Wi-Fi, then run private-adbd reconnect again.\n')
+        self.assertEqual(self.rows(), [])
+
+    def test_reconnect_waits_for_health_when_its_only_request_is_unconfirmed(self):
+        import shlex
+        self.heartbeat(state='failure')
+        healthy = self.heartbeat().read_bytes()
+        self.heartbeat(state='failure')
+        future = self.root/'next-heartbeat.json'
+        future.write_bytes(healthy); future.chmod(0o600)
+        log = self.root/'guardian.args'
+        guardian = self.prefix/'bin/am'
+        guardian.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {shlex.quote(str(log))}\n'
+                            f'(sleep 1; mv {shlex.quote(str(future))} {shlex.quote(str(self.state / "health.json"))}) &\n'
+                            'exit 124\n')
+        guardian.chmod(0o700)
+        result = self.call('reconnect')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(log.read_text().splitlines(), ['startservice', '--user', '0', '-n',
+                         'com.termux/.app.privateadb.PrivateAdbService'])
+        self.assertEqual(result.stdout, 'Private ADB is healthy on this phone.\n')
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(self.rows(), [])
+        self.assertFalse((self.state/'session.lock').exists())
+
+    def test_bare_status_explains_active_backoff_on_this_boot(self):
+        self.heartbeat(state='failure')
+        prefs = self.guardian_state(phase='candidate_failed')
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        base = prefs.read_text()
+        prefs.write_text(base.replace('</map>', f'    <string name="retryBoot">{boot}</string>\n'
+                                      f'    <long name="nextAttemptElapsedMs" value="{self.boot_ms()+195_000}" />\n</map>'))
+        lease = prefs.with_name('private_adb_native_lease.xml')
+        for owned in ('true', 'false'):
+            with self.subTest(owned=owned):
+                lease.write_text(f'<map>\n    <boolean name="ownedFlag" value="{owned}" />\n</map>\n')
+                lease.chmod(0o660)
+                result = self.call('status')
+                self.assertEqual((result.returncode, result.stderr), (1, ''))
+                if owned == 'true':
+                    self.assertNotIn('waiting to retry', result.stdout)
+                else:
+                    self.assertRegex(result.stdout, r'waiting to retry\. Check again in about 19[0-5] seconds\.\n$')
+        self.assertEqual(self.rows(), [])
+
+    def test_bare_status_reads_only_local_heartbeat_and_pending(self):
+        sample = self.heartbeat()
+        pending = self.state/'start.pending'
+        pending.write_text('unconfirmed\n')
+        pending.chmod(0o600)
+        port = self.state/'port'
+        port.write_text('37001\n')
+        port.chmod(0o600)
+        result = self.call('status')
+        self.assertEqual(self.rows(), [], 'bare status must not enter the native ADB path')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'Private ADB is healthy on this phone. The last start is unconfirmed.\n')
+        raw = self.call('status','--raw')
+        self.assertEqual((raw.returncode, raw.stdout), (0, 'health=healthy pending=yes (heartbeat snapshot)\n'))
+        self.assertEqual(self.rows(), [])
+        self.assertFalse((self.state/'session.lock').exists())
+        self.assertFalse((self.state/'native-home').exists())
+        self.assertEqual(port.read_text(), '37001\n')
+        self.assertEqual(pending.read_text(), 'unconfirmed\n')
+        self.assertTrue(sample.exists())
+
+    def test_bare_status_rejects_wrong_boot_old_future_and_malformed_samples(self):
+        now = self.boot_ms()
+        for label, boot, sample, expected in (
+                ('wrong boot', '00000000-0000-0000-0000-000000000000', None, 'stale'),
+                ('old', None, now-46000, 'stale'),
+                ('future', None, now+60000, 'unavailable'),
+                ('malformed', None, None, 'unavailable')):
+            with self.subTest(label=label):
+                if label == 'old' and now < 46000:
+                    self.skipTest('Linux fixture boot is too recent for a 46-second-old sample')
+                path = self.heartbeat(boot=boot, sample=sample)
+                if label == 'malformed':
+                    path.write_bytes(path.read_bytes().replace(b'healthy', b'heal\0thy'))
+                result = self.call('status','--raw')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'health={expected} pending=no', result.stdout)
+                self.assertEqual(self.rows(), [])
+
+    def test_reconnect_is_idempotent_when_healthy_and_refuses_pending(self):
+        self.heartbeat()
+        result = self.call('reconnect')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((result.stdout, result.stderr), ('Private ADB is already healthy on this phone.\n', ''))
+        pending = self.state/'start.pending'
+        pending.write_text('unconfirmed\n')
+        pending.chmod(0o600)
+        result = self.call('reconnect')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual((result.stdout, result.stderr), ('', 'The last start is unconfirmed. Verify the service over USB, then follow the private-adbd reconcile procedure.\n'))
+        self.assertEqual(pending.read_text(), 'unconfirmed\n')
+        self.assertEqual(self.rows(), [])
+
 
 if __name__ == '__main__': unittest.main(verbosity=2)

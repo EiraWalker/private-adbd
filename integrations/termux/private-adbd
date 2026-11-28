@@ -10,25 +10,271 @@ unset ADB_SERVER_SOCKET ANDROID_ADB_SERVER_PORT ADB_VENDOR_KEYS ENV BASH_ENV CDP
 unset ANDROID_USER_HOME ANDROID_SDK_HOME ANDROID_SERIAL ADB_TRACE ADB_EMU
 unset LD_PRELOAD LD_LIBRARY_PATH
 ADB="$PREFIX/bin/adb"
+AM="$PREFIX/bin/am"
 STATE="$HOME/.config/tablet-daemon"
 SERVICE=/data/local/tmp/private-adbd/service.sh
 PUBLISHER=/data/local/tmp/private-adbd/health-publisher.sh
+RECOVERY_COMPONENT=com.termux/.app.privateadb.PrivateAdbService
+RECOVERY_ENABLE=com.termux.action.PRIVATE_ADB_AUTOSTART_ENABLE
+RECOVERY_STOP=com.termux.action.PRIVATE_ADB_AUTOSTART_STOP
 fail() { printf 'private-adbd: %s\n' "$*" >&2; exit 2; }
 usage() {
- printf '%s\n' 'private-adbd start|ensure|status [native TLS connection port]' \
+ printf '%s\n' 'Daily use:' \
+  'private-adbd status                           # show health on this phone' \
+  'private-adbd reconnect                        # recover and wait for local health' \
+  'private-adbd enable                           # open the recovery confirmation' \
+  'private-adbd disable                          # turn off recovery without stopping the service' \
+  '' 'Advanced:' \
+  'private-adbd status --raw                     # show the machine-readable snapshot' \
+  'private-adbd status <native TLS connection port>  # live shell diagnostic' \
+  'private-adbd start|ensure [native TLS connection port]' \
   'private-adbd reconcile <connection port>     # read status; ensure publisher; clear pending' \
   'private-adbd pair <native TLS pairing port>   # enter code locally' \
   'Only 127.0.0.1; no port scanning or automatic pairing.'
 }
-cmd=${1:-start}
-case "$cmd" in help|-h|--help) usage; exit 0 ;; start|ensure|status|reconcile|pair) ;; *) usage >&2; exit 2 ;; esac
+cmd=${1:-help}
+case "$cmd" in help|-h|--help) usage; exit 0 ;; start|ensure|status|reconnect|enable|disable|reconcile|pair) ;; *) fail 'Unknown command. Run private-adbd help.' ;; esac
 (( $# <= 2 )) || fail 'too many arguments'
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 > 0 && 10#$1 < 65536 )); }
 safe_file() {
  [[ ! -L $1 ]] || return 1
  [[ ! -e $1 ]] || { [[ -f $1 ]] && [[ $(stat -c '%u:%a:%h' "$1") == "$app_uid:$2:1" ]]; }
 }
-[[ -x $ADB ]] || fail 'install Termux android-tools first'
+boot_clock_ms() {
+ local row ticks hz
+ local -a fields
+ # Called in a new command substitution after reading the heartbeat. A new
+ # process's own starttime is a CLOCK_BOOTTIME sample, even where the app
+ # cannot open /proc/uptime. Check the kernel's userspace tick rate.
+ IFS= read -r row 2>/dev/null </proc/self/stat || return 1
+ [[ ${row%% *} == "$BASHPID" && $row == *') '* ]] || return 1
+ IFS=' ' read -r -a fields <<<"${row##*) }"
+ ticks=${fields[19]:-}
+ [[ $ticks =~ ^(0|[1-9][0-9]{0,11})$ ]] || return 1
+ hz=$(getconf CLK_TCK 2>/dev/null) && [[ $hz == 100 ]] || return 1
+ printf '%s\n' "$((ticks * 10))"
+}
+read_health() {
+ local file="$STATE/health.json" size row boot sample watch child state now
+ local uuid='[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}'
+ local shape='^\{"version":1,"boot_id":"([0-9a-f-]+)","uptime_ms":(0|[1-9][0-9]{0,10}0),"watch_pid":(0|[1-9][0-9]{0,8}),"child_pid":(0|[1-9][0-9]{0,8}),"state":"(healthy|failure|stopped)"\}$'
+ safe_file "$file" 600 && [[ -f $file ]] || return 1
+ size=$(stat -c %s "$file" 2>/dev/null) && [[ $size =~ ^[0-9]{1,3}$ ]] && (( size < 160 )) || return 1
+ IFS= read -r -n 160 row 2>/dev/null <"$file" && [[ $row =~ $shape ]] || return 1
+ boot=${BASH_REMATCH[1]} sample=${BASH_REMATCH[2]}
+ watch=${BASH_REMATCH[3]} child=${BASH_REMATCH[4]} state=${BASH_REMATCH[5]}
+ # Bash read can discard NUL or truncate at LF; require exact publisher bytes.
+ cmp -s "$file" <(printf '%s\n' "$row") || return 1
+ [[ $boot =~ ^$uuid$ ]] || return 1
+ case "$state" in
+  healthy) (( watch > 1 && child > 1 )) || return 1 ;;
+  *) (( watch == 0 && child == 0 )) || return 1 ;;
+ esac
+ local current_boot
+ IFS= read -r current_boot 2>/dev/null </proc/sys/kernel/random/boot_id && [[ $current_boot =~ ^$uuid$ ]] || return 1
+ if [[ $boot != "$current_boot" ]]; then printf 'stale\n'; return; fi
+ now=$(boot_clock_ms) || return 1
+ (( sample <= now )) || return 1
+ if (( now - sample >= 45000 )); then printf 'stale\n'
+ elif [[ $state == healthy ]]; then printf 'healthy\n'
+ else printf 'failed\n'
+ fi
+}
+read_pending() {
+ pending=unknown
+ if safe_file "$STATE/start.pending" 600; then
+  if [[ -f $STATE/start.pending ]]; then pending=yes; else pending=no; fi
+ fi
+}
+observe_local() {
+ health=$(read_health) || health=unavailable
+ read_pending
+}
+print_status() {
+ local message retry
+ case $health in
+  healthy) message=${1:-'Private ADB is healthy on this phone.'} ;;
+  failed) message='Private ADB did not pass its local check.' ;;
+  stale) message='Private ADB has not reported its status recently.' ;;
+  *) message='Private ADB status is unavailable.' ;;
+ esac
+ case $pending in
+  yes) message+=' The last start is unconfirmed.' ;;
+  unknown) message+=' The last start could not be checked.' ;;
+  no)
+   read_guardian
+   if [[ $guardian_stopped == yes ]]; then message+=' Automatic recovery is off.'
+   elif [[ $guardian_paused == yes ]]; then message+=' Automatic recovery is paused.'
+   elif [[ $health != healthy ]]; then
+    if retry=$(retry_hint); then message+=" $retry"
+    else
+     case $guardian_phase in
+      discovering|bootstrap|candidate_failed) message+=' Automatic recovery has not confirmed health.' ;;
+      *) message+=' Run private-adbd reconnect.' ;;
+     esac
+    fi
+   fi ;;
+ esac
+ printf '%s\n' "$message"
+}
+read_guardian() {
+ local prefs="$app_root/shared_prefs/private_adb_autostart.xml" size line
+ local phase_pattern='^<string name="phase">([a-z_]{1,35})</string>$'
+ local time_pattern='^<long name="phaseElapsedMs" value="(0|[1-9][0-9]{0,12})" />$'
+ local retry_pattern='^<long name="nextAttemptElapsedMs" value="(0|[1-9][0-9]{0,12})" />$'
+ local boot_pattern='^<string name="retryBoot">([0-9a-f-]{36})</string>$'
+ guardian_stopped=no guardian_paused=no guardian_phase=unknown guardian_sample=
+ guardian_retry= guardian_retry_boot=
+ [[ ! -L shared_prefs && -d shared_prefs && $(stat -c %u shared_prefs) == "$app_uid" ]] || return 0
+ safe_file "$prefs" 660 && [[ -f $prefs ]] || return 0
+ size=$(stat -c %s "$prefs") && [[ $size =~ ^[0-9]{1,4}$ ]] && (( size <= 4096 )) || return 0
+ while IFS= read -r line; do
+  line=${line#"${line%%[![:blank:]]*}"}
+  case $line in
+   '<boolean name="userStopped" value="true" />') guardian_stopped=yes ;;
+   '<boolean name="safetyPaused" value="true" />') guardian_paused=yes ;;
+  esac
+  if [[ $line =~ $phase_pattern ]]; then guardian_phase=${BASH_REMATCH[1]}; fi
+  if [[ $line =~ $time_pattern ]]; then guardian_sample=${BASH_REMATCH[1]}; fi
+  if [[ $line =~ $retry_pattern ]]; then guardian_retry=${BASH_REMATCH[1]}; fi
+  if [[ $line =~ $boot_pattern ]]; then guardian_retry_boot=${BASH_REMATCH[1]}; fi
+ done 2>/dev/null <"$prefs"
+}
+retry_hint() {
+ local now boot size lease="$app_root/shared_prefs/private_adb_native_lease.xml"
+ [[ -n $guardian_retry && -n $guardian_retry_boot ]] || return 1
+ case $guardian_phase in discovering|bootstrap|waiting_wifi) return 1 ;; esac
+ # The caller read the guarded preferences directory in read_guardian.
+ # The APK reserves the next-attempt time before discovery. A failed
+ # candidate can still be followed by another candidate in the same window.
+ safe_file "$lease" 660 && [[ -f $lease ]] || return 1
+ size=$(stat -c %s "$lease" 2>/dev/null) && [[ $size =~ ^[0-9]{1,4}$ ]] && (( size <= 4096 )) || return 1
+ awk '/name="ownedFlag"/ {
+  seen++
+  if ($0 ~ /^[[:blank:]]*<boolean name="ownedFlag" value="false" \/>$/) closed++
+ } END {exit !(seen == 1 && closed == 1)}' "$lease" 2>/dev/null || return 1
+ IFS= read -r boot 2>/dev/null </proc/sys/kernel/random/boot_id && [[ $boot == "$guardian_retry_boot" ]] || return 1
+ now=$(boot_clock_ms) && (( guardian_retry > now )) || return 1
+ printf 'Automatic recovery is waiting to retry. Check again in about %s seconds.\n' "$(((guardian_retry-now+999)/1000))"
+}
+pending_hint() {
+ case $pending in
+  yes) printf '%s\n' 'The last start is unconfirmed. Verify the service over USB, then follow the private-adbd reconcile procedure.' >&2 ;;
+  unknown) printf '%s\n' 'The last start could not be checked. Inspect the private ADB setup before retrying.' >&2 ;;
+ esac
+}
+guardian_blocked() {
+ if [[ $guardian_stopped == yes ]]; then
+  printf '%s\n' 'Automatic recovery is off. Run private-adbd enable and confirm in Termux.' >&2 || :
+ elif [[ $guardian_paused == yes ]]; then
+  printf '%s\n' 'Automatic recovery is paused. Run private-adbd enable and confirm in Termux.' >&2 || :
+ else
+  return 1
+ fi
+ return 0
+}
+check_recovery_am() {
+ local part
+ for part in files/usr files/usr/bin; do
+  [[ ! -L $part && -d $part && $(stat -c %u "$part") == "$app_uid" ]] || return 1
+ done
+ [[ -x $AM ]] && { safe_file "$AM" 700 || safe_file "$AM" 755; }
+}
+enable_recovery() {
+ read_pending
+ if [[ $pending != no ]]; then pending_hint; return 2; fi
+ # A saved phase and the independent daemon heartbeat do not prove that
+ # the recovery service is running. Always use the existing confirmation.
+ check_recovery_am || fail 'Termux cannot open the recovery confirmation. Check the Termux am command.'
+ if timeout 5 "$AM" start --user 0 -n com.termux/.app.TermuxActivity -a "$RECOVERY_ENABLE" >/dev/null 2>&1; then
+  printf '%s\n' 'Confirm Enable in Termux to turn on automatic recovery.'
+  return 0
+ fi
+ printf '%s\n' 'Could not confirm that Termux opened. Bring Termux to the front and check for the Enable dialog.' >&2
+ return 1
+}
+disable_recovery() {
+ local started now
+ read_guardian
+ if [[ $guardian_stopped == yes ]]; then
+  printf '%s\n' 'Automatic recovery is already off.'
+  return 0
+ fi
+ check_recovery_am || fail 'Termux cannot turn off recovery. Check the Termux am command.'
+ started=$(boot_clock_ms) || fail 'Cannot time the recovery change safely.'
+ # This action stops only recovery. It does not send a daemon control command.
+ timeout 5 "$AM" startservice --user 0 -n "$RECOVERY_COMPONENT" -a "$RECOVERY_STOP" >/dev/null 2>&1 || :
+ while :; do
+  read_guardian
+  if [[ $guardian_stopped == yes ]]; then
+   printf '%s\n' 'Automatic recovery is off. The current Private ADB service was not stopped.'
+   return 0
+  fi
+  now=$(boot_clock_ms) || break
+  (( now >= started && now - started < 8000 )) || break
+  sleep 1 || break
+ done
+ printf '%s\n' 'Could not confirm that automatic recovery turned off. Run private-adbd status.' >&2
+ return 1
+}
+request_recovery() {
+ local started now previous_guardian_sample retry request_confirmed=yes
+ if [[ $pending != no ]]; then pending_hint; return 2; fi
+ if [[ $health == healthy ]]; then
+  print_status 'Private ADB is already healthy on this phone.'
+  return 0
+ fi
+ read_guardian
+ if guardian_blocked; then return 2; fi
+ previous_guardian_sample=$guardian_sample
+ check_recovery_am || fail 'Termux cannot start recovery. Check the Termux am command.'
+ started=$(boot_clock_ms) || fail 'cannot time recovery safely'
+ read_pending
+ if [[ $pending != no ]]; then pending_hint; return 2; fi
+ read_guardian
+ if guardian_blocked; then return 2; fi
+ # The APK alone owns Stop, safety pause, config, backoff and network policy.
+ # This requests its idempotent service start, never Enable or a native dispatch.
+ # A lost acknowledgement does not mean Android rejected the request.
+ timeout 5 "$AM" startservice --user 0 -n "$RECOVERY_COMPONENT" >/dev/null 2>&1 || request_confirmed=no
+ if [[ -t 2 ]]; then printf '%s\n' 'Waiting for this phone to recover (about 75 seconds at most)...' >&2; fi
+ # Leave the guardian in charge of the recovery window and its backoff.
+ while :; do
+  observe_local
+  if [[ $health == healthy && $pending == no ]]; then
+   print_status
+   return 0
+  fi
+  read_guardian
+  if [[ $pending == unknown || ($pending == yes && ($guardian_stopped == yes || $guardian_paused == yes)) ]]; then
+   pending_hint; return 2
+  fi
+  if guardian_blocked; then return 2; fi
+  now=$(boot_clock_ms) || break
+  if [[ $pending == no && $guardian_phase == waiting_wifi && -n $guardian_sample && $guardian_sample != "$previous_guardian_sample" ]] &&
+     (( guardian_sample >= started && guardian_sample <= now )); then
+   printf '%s\n' 'Connect this phone to Wi-Fi, then run private-adbd reconnect again.' >&2
+   return 1
+  fi
+  (( now >= started && now - started < 75000 )) || break
+  sleep 2 || break
+ done
+ if [[ $pending != no ]]; then pending_hint; return 2; fi
+ if retry=$(retry_hint); then
+  printf '%s\n' "$retry" >&2
+ elif [[ $request_confirmed == no ]]; then
+  printf '%s\n' 'Automatic recovery could not be confirmed. Keep Termux open and check Wi-Fi.' >&2
+ else
+  printf '%s\n' 'Private ADB is still not healthy. Check Wi-Fi or diagnose the service over USB.' >&2
+ fi
+ return 1
+}
+local_command=0
+case "$cmd:$#:${2-}" in
+ status:1:|status:2:--raw|reconnect:1:|enable:1:|disable:1:) local_command=1 ;;
+ reconnect:*|enable:*|disable:*) fail "Run private-adbd $cmd without arguments." ;;
+ *) [[ -x $ADB ]] || fail 'install Termux android-tools first' ;;
+esac
 app_uid=$(id -u) || fail 'app UID unavailable'
 cd /data/data/com.termux || fail 'app root unavailable'
 app_root=$(pwd -P) || exit 2
@@ -37,6 +283,20 @@ for part in files files/home files/home/.config files/home/.config/tablet-daemon
 done
 [[ $(cd "$STATE" && pwd -P) == "$app_root/files/home/.config/tablet-daemon" ]] || fail 'symlink ancestor'
 [[ $(stat -c '%u:%a' "$STATE") == "$app_uid:700" ]] || fail 'config directory must be app-owned 0700'
+if (( local_command )); then
+ observe_local
+ case $cmd in
+  reconnect) request_recovery; exit $? ;;
+  enable) enable_recovery; exit $? ;;
+  disable) disable_recovery; exit $? ;;
+ esac
+ if [[ ${2-} == --raw ]]; then
+  printf 'health=%s pending=%s (heartbeat snapshot)\n' "$health" "$pending"
+ else
+  print_status
+ fi
+ [[ $health == healthy ]]; exit $?
+fi
 safe_file "$STATE/device.serial" 600 && [[ -f $STATE/device.serial ]] || fail 'missing or unsafe device.serial'
 IFS= read -r SERIAL <"$STATE/device.serial" || fail 'serial must be newline-terminated'
 [[ $SERIAL =~ ^[A-Za-z0-9._-]{1,128}$ ]] || fail 'invalid serial data'

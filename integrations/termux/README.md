@@ -3,8 +3,11 @@
 The base integration adds **two scripts**, not an APK, permission bypass, boot hook,
 or a second daemon supervisor. It requires the existing debuggable `com.termux` fork with
 `PrivateAdbService`/`AutostartConfig` (the same APK on every participating device).
-No changes to `lifecycle/service.sh` are needed. The private daemon still uses
-its own keys and fixed `127.0.0.1:27184` endpoint.
+Recovery after a watch PID is reused requires the updated
+[`lifecycle/service.sh`](../../lifecycle/service.sh). To replace it, use the
+[lifecycle update procedure](../../lifecycle/README.md#installation-contract)
+with an independent authorized connection. The private daemon retains its own
+keys and fixed `127.0.0.1:27184` endpoint.
 
 ## Source ownership
 
@@ -66,15 +69,17 @@ matching APK and configuration together; no old-command alias is provided.
 The state directory **intentionally remains `.config/tablet-daemon`**. Preserve
 its existing `native-home` keys/pairing, `device.serial`, `autostart.json`,
 `health.json`, `session.lock`, `port` and `start.pending`; do not migrate or
-reset them for this command-only rename. `TABLET_DAEMON_EXPECTED_SERIAL`, the
-configuration/heartbeat formats, `PrivateAdbService`/`AutostartConfig` and the
-`tablet-guardian` command remain unchanged.
+reset them for a CLI upgrade. `TABLET_DAEMON_EXPECTED_SERIAL`, the
+configuration and heartbeat formats, and `PrivateAdbService` remain unchanged.
+On a phone with no remaining caller, remove the legacy `tablet-guardian`
+script only after the new `private-adbd` is installed and verified. Do not
+remove it from an older tablet setup that still uses it.
 Within `autostart.json`, update only `managerPath` to the new command path;
 retain the existing identity, enabled setting and heartbeat path.
 
 The Termux Bash wrapper and shell-owned daemon ELF are both named `private-adbd`
 but have different paths and interfaces: the wrapper above takes
-`start|ensure|status|reconcile|pair`; `/data/local/tmp/private-adbd/private-adbd`
+`status|reconnect|enable|disable|start|ensure|reconcile|pair`; `/data/local/tmp/private-adbd/private-adbd`
 is the existing daemon binary, not the Termux command.
 
 ### Safe deployment responsibilities
@@ -111,6 +116,40 @@ These are deployment instructions, not an installer that runs an application:
    This integration does not grant either or modify app preferences silently.
 
 ## CLI and pairing (inside Termux)
+
+For daily use, no system Wireless debugging port is needed:
+
+```sh
+private-adbd status       # health on this phone and any recovery blocker
+private-adbd reconnect    # recover and wait for confirmation
+private-adbd enable       # open the confirmation to allow automatic recovery
+private-adbd disable      # stop automatic recovery, not the running service
+private-adbd status --raw # machine-readable health and pending snapshot
+```
+
+`status` and `status --raw` do not run ADB or change state. They return 0 for a fresh
+healthy heartbeat from the current boot (less than 45 seconds old), and 1 for
+stale, failed or unavailable health. This is **local** health, not a Tailnet
+connectivity check. `status <connection port>` remains the explicit live
+diagnostic through authenticated system ADB.
+
+`private-adbd` without arguments shows help. `enable` opens the existing Termux
+confirmation. `disable` saves the automatic recovery Stop state through the
+existing Termux service without stopping private-adbd. Use the Termux `am`
+command shipped with your setup; no separate recovery script is required.
+
+`reconnect` does not restart a healthy daemon. If recovery is necessary, it
+asks the Termux recovery service to start once and waits about 75 seconds for a fresh
+healthy local heartbeat and no unconfirmed start. Exit 0 means local health
+was observed, not that another device can connect over Tailnet. Exit 1 means
+recovery did not finish or needs Wi-Fi. Exit 2 means a safety check blocked
+recovery. If the request returns without confirmation, the command continues
+to check local health through the original deadline. If the guardian is still
+waiting to retry, the command shows when to check again. The command does not
+enable a stopped or paused guardian, reset its retry timer, or send another
+start request. If a start is unconfirmed, verify
+the service through an independent USB connection and follow the explicit
+`reconcile` procedure below. Do not delete the pending record.
 
 Install the Termux `android-tools`, Bash, coreutils and `flock` dependencies.
 Pair **once, explicitly** using the pairing port in Android Wireless debugging;
