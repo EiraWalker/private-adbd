@@ -43,6 +43,7 @@ status, SELinux context, boot ID, and monotonic uptime.
 
 ```sh
 /system/bin/sh /data/local/tmp/private-adbd/service.sh start
+/system/bin/sh /data/local/tmp/private-adbd/service.sh recover
 /system/bin/sh /data/local/tmp/private-adbd/service.sh status
 /system/bin/sh /data/local/tmp/private-adbd/service.sh stop
 /system/bin/sh /data/local/tmp/private-adbd/service.sh restart
@@ -62,6 +63,19 @@ path above, explicitly through `/system/bin/sh`.
   context are checked before signals. Unknown live identities are refused.
 - A subsequent authorized `start` can reclaim an exactly identified surviving
   child after watch death. The watch does **not** resurrect itself.
+- `recover` is the stricter entry point for reconciling a lost acknowledgement.
+  It takes the same control lock as `start`/`stop`/`restart`, and uses the birth
+  lock for its snapshot. An exact healthy pair is success without a start.
+  Only absent or proven dead watch and child, no held watch lock, no failure
+  latch, and no live gate or untracked daemon/legacy supervisor permit a launch.
+  A busy lock or incomplete state (including an exact surviving child) is a
+  retryable exit 1; the guard does not reclaim the surviving process. Invalid
+  or unknown identity/state and a failure latch are exit 2 with the exact
+  stdout line `private-adbd-recover-v1:refused`. A detached launch uses the same
+  watch and child path as `start`, but rechecks stopped state before admission
+  and retains the control lock until publishing the watch identity even if the
+  caller disappears. `recover` returns 0 only on an exact healthy snapshot. It
+  does not clear a failure latch or restart the daemon.
 - Never delete lock files: kernel flock ownership, not file presence, is the
   authority. Legacy `run.lock` and unknown files are left untouched.
 - Only `v2.current.log` and `v2.previous.log` are written as lifecycle logs, each

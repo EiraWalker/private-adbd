@@ -32,6 +32,7 @@ class ServiceTests(unittest.TestCase):
         source = source.replace('EXPECT_CONTEXT=u:r:shell:s0', 'EXPECT_CONTEXT=fixture-context')
         source = source.replace('cat /proc/$$/attr/current', 'printf fixture-context')
         source = source.replace('cat "/proc/$p/attr/current"', 'printf fixture-context')
+        source = source.replace('ps -A -o PID,NAME', 'ps -A -o pid=,comm=')
         self.script.write_text(source)
         self.script.chmod(0o700)
         bindir = self.root / 'bin'
@@ -65,7 +66,10 @@ class ServiceTests(unittest.TestCase):
         daemon.write_text('import os,time,sys\np=os.path.dirname(__file__)\nopen(p+"/launches","a").write(str(os.getpid())+"\\n")\nmode=open(p+"/mode").read().strip()\nif mode.startswith("exit"):\n time.sleep(.3); sys.exit(int(mode[4:]))\nend=time.monotonic()+180\nwhile time.monotonic()<end: time.sleep(.2)\n')
         source = self.script.read_text().replace('"$DAEMON" --keys "$KEYS" --serial "$SERIAL"', '"$DAEMON" "$BASE/fixture.py" --keys "$KEYS" --serial "$SERIAL"')
 
-        self.script.write_text(source.replace('watch 7>&- </dev/null >/dev/null 2>&1 &', 'watch 7>&- </dev/null >>"$BASE/watch-debug.log" 2>&1 &'))
+        for control_fd in ('7>&-', '7>&7'):
+            source = source.replace(f'watch {control_fd} </dev/null >/dev/null 2>&1 &',
+                                    f'watch {control_fd} </dev/null >>"$BASE/watch-debug.log" 2>&1 &')
+        self.script.write_text(source)
         (self.base / 'mode').write_text('run')
 
     def tearDown(self):
@@ -128,6 +132,80 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.call('stop').returncode, 0)
         self.assertEqual(self.call('status').returncode, 3)
 
+    def test_recover_starts_only_a_stopped_service_and_is_idempotent(self):
+        r = self.call('recover')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        first = self.await_running()
+        r = self.call('recover')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.call('status').stdout, first)
+        self.assertEqual(len((self.base / 'launches').read_text().splitlines()), 1)
+
+    def test_recover_is_retryable_while_any_lifecycle_lock_is_held_without_ready_pair(self):
+        for name in ('v2.control.lock', 'v2.birth.lock', 'v2.watch.lock'):
+            with self.subTest(lock=name):
+                lock = self.base / name
+                lock.touch(mode=0o600)
+                with lock.open('rb') as held:
+                    flock = [TOYBOX, 'flock'] if TOYBOX else ['flock']
+                    subprocess.run([*flock, '-n', str(held.fileno())], check=True, pass_fds=(held.fileno(),))
+                    r = self.call('recover', timeout=5)
+                    self.assertEqual((r.returncode, r.stdout), (1, ''))
+                    self.assertFalse((self.base / 'launches').exists())
+
+    def test_recover_refuses_latch_or_invalid_record_with_exact_marker(self):
+        for name in ('v2.failure', 'v2.watch', 'v2.child', 'v2.gate'):
+            with self.subTest(state=name):
+                path = self.base / name
+                before = b'exit=2 retries=0\n' if name == 'v2.failure' else b'invalid fixture\n'
+                path.write_bytes(before)
+                path.chmod(0o600)
+                r = self.call('recover')
+                self.assertEqual((r.returncode, r.stdout), (2, 'private-adbd-recover-v1:refused\n'))
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse((self.base / 'launches').exists())
+                path.unlink()
+
+    def test_recover_rechecks_for_an_exact_child_before_detached_watch_admission(self):
+        self.assertEqual(self.call('start').returncode, 0)
+        child_path = self.base / 'v2.child'
+        record = child_path.read_text().split()
+        self.assertEqual(self.call('stop').returncode, 0)
+        script = self.script.read_text()
+        anchor = '  recover_snapshot admitted >/dev/null; admission=$?'
+        self.assertIn(anchor, script)
+        # Synchronize only the fixture's detached contender, which already
+        # holds both lifecycle locks. The second check must see this exact child.
+        self.script.write_text(script.replace(anchor, '''  : >"$BASE/admission-paused"
+  for _ in 1 2 3 4 5; do
+   [ ! -f "$BASE/admission-continue" ] || break
+   sleep 1
+  done
+  [ -f "$BASE/admission-continue" ] || exit 99
+''' + anchor, 1))
+        recover = subprocess.Popen([SHELL, str(self.script), 'recover'], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: recover.poll() is None and recover.kill())
+        end = time.monotonic() + 5
+        while not (self.base / 'admission-paused').exists() and time.monotonic() < end:
+            time.sleep(.02)
+        self.assertTrue((self.base / 'admission-paused').exists())
+        with subprocess.Popen([str(self.base / 'private-adbd'), str(self.base / 'fixture.py'),
+                               '--keys', str(self.base / 'authorized_keys'), '--serial', 'FIXTURE-SERIAL-001']) as child:
+            try:
+                proc = Path('/proc', str(child.pid))
+                record[:2] = [str(child.pid), (proc / 'stat').read_text().rsplit(') ', 1)[1].split()[19]]
+                child_path.write_text(' '.join(record) + '\n')
+                child_path.chmod(0o600)
+                (self.base / 'admission-continue').touch()
+                out, err = recover.communicate(timeout=25)
+                self.assertEqual(recover.returncode, 1, out + err)
+                self.assertIsNone(child.poll(), 'automatic recovery must not reclaim an exact child')
+                self.assertFalse((self.base / 'v2.watch').exists())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
     def test_concurrent_start_has_one_watch_and_child(self):
         calls = [subprocess.Popen([SHELL, str(self.script), 'start'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(4)]
         results = [(p.communicate(timeout=30), p.returncode) for p in calls]
@@ -177,7 +255,14 @@ class ServiceTests(unittest.TestCase):
         watch = (self.base / 'v2.watch').read_text().split()
         old = (self.base / 'v2.child').read_text().split()
         self.signal_record('watch', signal.SIGKILL)
+        end = time.monotonic() + 3
+        while self.is_alive(int(watch[0])) and time.monotonic() < end:
+            time.sleep(.01)
+        self.assertFalse(self.is_alive(int(watch[0])))
         self.assertTrue(Path('/proc', old[0]).exists())
+        self.assertEqual(self.call('recover').returncode, 1)
+        self.assertTrue(self.is_alive(int(old[0])), 'guard must not reclaim an existing child')
+        self.assertEqual(len((self.base / 'launches').read_text().splitlines()), 1)
         r = self.call('start')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.await_running()
@@ -247,6 +332,8 @@ class ServiceTests(unittest.TestCase):
         (self.base / 'v2.child').write_text(' '.join(fields) + '\n')
         (self.base / 'v2.child').chmod(0o600)
         self.assertEqual(self.call('status').returncode, 4)
+        refusal = self.call('recover')
+        self.assertEqual((refusal.returncode, refusal.stdout), (2, 'private-adbd-recover-v1:refused\n'))
         self.assertNotEqual(self.call('start').returncode, 0)
         self.assertEqual(self.call('stop').returncode, 2)
         self.assertIsNone(sleeper.poll())
@@ -265,7 +352,7 @@ class ServiceTests(unittest.TestCase):
                 fields[:2] = [str(replacement.pid), str(birth - 1)]
                 record.write_text(' '.join(fields) + '\n')
                 record.chmod(0o600)
-                result = self.call('start')
+                result = self.call('recover')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.await_running()
                 self.assertIsNone(replacement.poll(), 'a reused PID must not be signalled')

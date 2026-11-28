@@ -28,14 +28,18 @@ usage() {
   'private-adbd status --raw                     # show the machine-readable snapshot' \
   'private-adbd status <native TLS connection port>  # live shell diagnostic' \
   'private-adbd start|ensure [native TLS connection port]' \
+  'private-adbd reconcile-pending <native TLS connection port>  # recover only an existing pending start' \
   'private-adbd reconcile <connection port>     # read status; ensure publisher; clear pending' \
   'private-adbd pair <native TLS pairing port>   # enter code locally' \
   'Only 127.0.0.1; no port scanning or automatic pairing.'
 }
 cmd=${1:-help}
-case "$cmd" in help|-h|--help) usage; exit 0 ;; start|ensure|status|reconnect|enable|disable|reconcile|pair) ;; *) fail 'Unknown command. Run private-adbd help.' ;; esac
+case "$cmd" in help|-h|--help) usage; exit 0 ;; start|ensure|status|reconnect|enable|disable|reconcile|reconcile-pending|pair) ;; *) fail 'Unknown command. Run private-adbd help.' ;; esac
 (( $# <= 2 )) || fail 'too many arguments'
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 > 0 && 10#$1 < 65536 )); }
+if [[ $cmd == reconcile-pending ]]; then
+ [[ $# == 2 ]] && valid_port "$2" || fail 'reconcile-pending requires one observed native TLS connection port'
+fi
 safe_file() {
  [[ ! -L $1 ]] || return 1
  [[ ! -e $1 ]] || { [[ -f $1 ]] && [[ $(stat -c '%u:%a:%h' "$1") == "$app_uid:$2:1" ]]; }
@@ -82,10 +86,21 @@ read_health() {
 }
 read_pending() {
  pending=unknown
- if safe_file "$STATE/start.pending" 600; then
-  if [[ -f $STATE/start.pending ]]; then pending=yes; else pending=no; fi
+ if safe_file "$STATE/start.pending" 600 && [[ -f $STATE/start.pending ]] &&
+    cmp -s "$STATE/start.pending" <(printf '%s\n' unconfirmed); then
+  pending=yes
+ elif [[ ! -e $STATE/start.pending && ! -L $STATE/start.pending ]]; then
+  # A confirmed dispatch may remove pending during an observer's reads.
+  pending=no
  fi
 }
+reserve_pending() (
+ # An observer must see missing or complete bytes, never our partial write.
+ temp=$(mktemp "$STATE/.start.pending.XXXXXX") || exit 1
+ trap 'rm -f -- "$temp"' EXIT
+ printf '%s\n' unconfirmed >"$temp" &&
+  mv -nT -- "$temp" "$STATE/start.pending" && [[ ! -e $temp ]]
+)
 observe_local() {
  health=$(read_health) || health=unavailable
  read_pending
@@ -159,7 +174,7 @@ retry_hint() {
 }
 pending_hint() {
  case $pending in
-  yes) printf '%s\n' 'The last start is unconfirmed. Verify the service over USB, then follow the private-adbd reconcile procedure.' >&2 ;;
+  yes) printf '%s\n' 'The last start is still unconfirmed. Automatic recovery needs an authenticated native connection to check it.' >&2 ;;
   unknown) printf '%s\n' 'The last start could not be checked. Inspect the private ADB setup before retrying.' >&2 ;;
  esac
 }
@@ -182,7 +197,7 @@ check_recovery_am() {
 }
 enable_recovery() {
  read_pending
- if [[ $pending != no ]]; then pending_hint; return 2; fi
+ if [[ $pending == unknown ]]; then pending_hint; return 2; fi
  # A saved phase and the independent daemon heartbeat do not prove that
  # the recovery service is running. Always use the existing confirmation.
  check_recovery_am || fail 'Termux cannot open the recovery confirmation. Check the Termux am command.'
@@ -219,8 +234,8 @@ disable_recovery() {
 }
 request_recovery() {
  local started now previous_guardian_sample retry request_confirmed=yes
- if [[ $pending != no ]]; then pending_hint; return 2; fi
- if [[ $health == healthy ]]; then
+ if [[ $pending == unknown ]]; then pending_hint; return 2; fi
+ if [[ $health == healthy && $pending == no ]]; then
   print_status 'Private ADB is already healthy on this phone.'
   return 0
  fi
@@ -230,7 +245,7 @@ request_recovery() {
  check_recovery_am || fail 'Termux cannot start recovery. Check the Termux am command.'
  started=$(boot_clock_ms) || fail 'cannot time recovery safely'
  read_pending
- if [[ $pending != no ]]; then pending_hint; return 2; fi
+ if [[ $pending == unknown ]]; then pending_hint; return 2; fi
  read_guardian
  if guardian_blocked; then return 2; fi
  # The APK alone owns Stop, safety pause, config, backoff and network policy.
@@ -246,12 +261,10 @@ request_recovery() {
    return 0
   fi
   read_guardian
-  if [[ $pending == unknown || ($pending == yes && ($guardian_stopped == yes || $guardian_paused == yes)) ]]; then
-   pending_hint; return 2
-  fi
+  if [[ $pending == unknown ]]; then pending_hint; return 2; fi
   if guardian_blocked; then return 2; fi
   now=$(boot_clock_ms) || break
-  if [[ $pending == no && $guardian_phase == waiting_wifi && -n $guardian_sample && $guardian_sample != "$previous_guardian_sample" ]] &&
+  if [[ $guardian_phase == waiting_wifi && -n $guardian_sample && $guardian_sample != "$previous_guardian_sample" ]] &&
      (( guardian_sample >= started && guardian_sample <= now )); then
    printf '%s\n' 'Connect this phone to Wi-Fi, then run private-adbd reconnect again.' >&2
    return 1
@@ -259,13 +272,15 @@ request_recovery() {
   (( now >= started && now - started < 75000 )) || break
   sleep 2 || break
  done
- if [[ $pending != no ]]; then pending_hint; return 2; fi
+ if [[ $pending == unknown ]]; then pending_hint; return 2; fi
  if retry=$(retry_hint); then
   printf '%s\n' "$retry" >&2
+ elif [[ $pending == yes ]]; then
+  pending_hint
  elif [[ $request_confirmed == no ]]; then
   printf '%s\n' 'Automatic recovery could not be confirmed. Keep Termux open and check Wi-Fi.' >&2
  else
-  printf '%s\n' 'Private ADB is still not healthy. Check Wi-Fi or diagnose the service over USB.' >&2
+  printf '%s\n' 'Private ADB is still not healthy. Check Wi-Fi or diagnose the service through an independent authorized connection.' >&2
  fi
  return 1
 }
@@ -273,6 +288,7 @@ local_command=0
 case "$cmd:$#:${2-}" in
  status:1:|status:2:--raw|reconnect:1:|enable:1:|disable:1:) local_command=1 ;;
  reconnect:*|enable:*|disable:*) fail "Run private-adbd $cmd without arguments." ;;
+ reconcile-pending:*) ;; # The idle path must not require the native client.
  *) [[ -x $ADB ]] || fail 'install Termux android-tools first' ;;
 esac
 app_uid=$(id -u) || fail 'app UID unavailable'
@@ -303,17 +319,32 @@ IFS= read -r SERIAL <"$STATE/device.serial" || fail 'serial must be newline-term
 # read discards NUL; validate the complete file, including a suffix after LF.
 cmp -s "$STATE/device.serial" <(printf '%s\n' "$SERIAL") || fail 'noncanonical serial bytes'
 [[ -z ${TABLET_DAEMON_EXPECTED_SERIAL:-} || $TABLET_DAEMON_EXPECTED_SERIAL == "$SERIAL" ]] || fail 'app/config identity mismatch'
-for name in session.lock port start.pending; do safe_file "$STATE/$name" 600 || fail 'unsafe wrapper state'; done
-exec 9>>"$STATE/session.lock"
+for name in session.lock port start.pending; do
+ [[ $cmd == reconcile-pending && $name == start.pending ]] && continue
+ safe_file "$STATE/$name" 600 || fail 'unsafe wrapper state'
+done
+exec 9>>"$STATE/session.lock" || { printf '%s\n' 'private-adbd: cannot open session lock' >&2; exit 1; }
 flock -n 9 || { printf '%s\n' 'private-adbd: another command is running' >&2; exit 1; }
-if [[ $cmd == start || $cmd == ensure ]]; then
- [[ ! -e $STATE/start.pending ]] || fail 'previous dispatch unconfirmed; use status/reconcile, never replay start'
-fi
+read_pending
+case $cmd in
+ start|ensure|reconcile) [[ $pending != unknown ]] || fail 'unknown pending state' ;;
+ reconcile-pending)
+  # A guardian snapshot is advisory. Only this locked observation controls
+  # dispatch, and an absent latch is success without entering the ADB path.
+  case $pending in
+   no) exit 0 ;;
+   yes) [[ -x $ADB ]] || fail 'install Termux android-tools first' ;;
+   *) fail 'unknown pending state' ;;
+  esac ;;
+esac
 # This dedicated local server has its own native-only key and default key HOME.
 # Never copy this public key into private-adbd/authorized_keys.
 NATIVE_HOME="$STATE/native-home"
 for dir in "$NATIVE_HOME" "$NATIVE_HOME/.android"; do
  [[ ! -L $dir ]] || fail 'unsafe native key directory'
+ if [[ $pending == yes && $cmd != pair ]]; then
+  [[ -d $dir ]] || fail 'missing existing native key directory; pending retained'
+ fi
  [[ -e $dir ]] || mkdir "$dir" || fail 'cannot provision native key directory'
  [[ -d $dir && $(stat -c '%u:%a' "$dir") == "$app_uid:700" ]] || fail 'unsafe native key directory'
 done
@@ -329,6 +360,7 @@ adb_call() {
 }
 adb_local() { local seconds=$1; shift; adb_call "$seconds" -H localhost -P 5038 "$@"; }
 if [[ ! -f $KEY ]]; then
+ [[ $pending != yes || $cmd == pair ]] || fail 'missing existing native key; pending retained'
  [[ ! -e $KEY.pub ]] || fail 'orphan native public key; repair manually'
  adb_call 5 keygen "$KEY" >/dev/null 2>&1 || fail 'native key generation failed'
 fi
@@ -347,30 +379,76 @@ fi
 valid_port "$port" || fail 'provide the observed native TLS connection port'
 endpoint="127.0.0.1:$port"
 adb_local 5 connect "$endpoint" >/dev/null 2>&1 || exit 1
-state=$(adb_local 3 -s "$endpoint" get-state 2>/dev/null) || exit 1
+transport=$(adb_local 3 -s "$endpoint" transport-id 2>/dev/null) || exit 1
+[[ $transport =~ ^[1-9][0-9]{0,17}$ ]] || exit 1
+# Pin the verified live transport. If that connection is replaced, its port
+# alias must not select a new transport for the dispatch after identity checks.
+state=$(adb_local 3 -t "$transport" get-state 2>/dev/null) || exit 1
 [[ $state == device ]] || exit 1
-actual=$(adb_local 5 -s "$endpoint" shell -T getprop ro.serialno 2>/dev/null) || exit 1
-actual=${actual%$'\r'}
-[[ $actual == "$SERIAL" ]] || fail 'wrong device; no control command sent'
-uid=$(adb_local 5 -s "$endpoint" shell -T id -u 2>/dev/null) || exit 1
-uid=${uid%$'\r'}
-[[ $uid == 2000 ]] || fail 'native channel is not shell UID 2000'
-printf '%s\n' "$port" >"$STATE/port" || fail 'cannot save observed port'
-if [[ $cmd == status ]]; then
- adb_local 8 -s "$endpoint" shell -T "/system/bin/sh $SERVICE status"; exit $?
+# Raw -T requires shell-v2. Keep its exit status separate from stdout and
+# compare bytes (Bash command substitutions discard NUL and final LF).
+reply_hex() (set -o pipefail; od -An -v -tx1 | tr -d ' \n')
+reply_line() { printf '%s\n' "$1" | reply_hex; }
+shell_reply() {
+ local seconds=$1; shift
+ local -a codes
+ # Called only via $(...). Neither the pipeline nor its waiting shell should
+ # retain a copy of the wrapper flock after the wrapper has been killed.
+ exec 9>&-
+ adb_local "$seconds" -t "$transport" shell -T "$@" </dev/null 2>/dev/null | head -c 256 | reply_hex
+ codes=("${PIPESTATUS[@]}")
+ (( codes[1] == 0 && codes[2] == 0 )) || return 1
+ return "${codes[0]}"
+}
+actual=$(shell_reply 5 getprop ro.serialno) || exit 1
+expected=$(reply_line "$SERIAL") || fail 'cannot encode expected serial'
+[[ $actual == "$expected" ]] || fail 'wrong device; no control command sent'
+uid=$(shell_reply 5 id -u) || exit 1
+expected=$(reply_line 2000) || fail 'cannot encode expected UID'
+[[ $uid == "$expected" ]] || fail 'native channel is not shell UID 2000'
+if [[ $cmd != reconcile-pending ]]; then
+ printf '%s\n' "$port" >"$STATE/port" || fail 'cannot save observed port'
 fi
+live_status() { adb_local 8 -t "$transport" shell -T "/system/bin/sh $SERVICE status"; }
+if [[ $cmd == status ]]; then
+ live_status; exit $?
+fi
+complete=private-adbd-recover-v1:complete
+refusal=private-adbd-recover-v1:refused
+# A nonzero acknowledgement requires the explicit shell-v2 exit frame; a
+# marker followed by plain EOF or an apparent client success is insufficient.
+ack=42
+confirmed=$(reply_line "$complete") || fail 'cannot encode recovery result'
+refused=$(reply_line "$refusal") || fail 'cannot encode recovery result'
+# ADB can reconnect a transport. Repeat identity checks in the same shell-v2
+# stream as the mutation, so neither a replacement port nor a reconnect can
+# separate the final checks from dispatch. SERIAL is already strict ASCII data.
+identity_guard="native_serial=\$(/system/bin/getprop ro.serialno && printf .) &&
+native_uid=\$(/system/bin/id -u && printf .) || exit 1
+if [ \"\$native_serial\" != '$SERIAL
+.' ] || [ \"\$native_uid\" != '2000
+.' ]; then printf '%s\n' '$refusal'; exit 2; fi
+"
 if [[ $cmd == reconcile ]]; then
  # Explicit operator action: no daemon start, only exact status + publisher.
- adb_local 12 -s "$endpoint" shell -T "/system/bin/sh $SERVICE status && /system/bin/sh $PUBLISHER ensure" || fail 'reconciliation unconfirmed; pending retained'
- safe_file "$STATE/start.pending" 600 || fail 'unsafe pending state'
- rm -f "$STATE/start.pending" || fail 'cannot clear pending state'
- exit 0
+ live_status || fail 'reconciliation unconfirmed; pending retained'
+ response=$(shell_reply 12 "$identity_guard/system/bin/sh $SERVICE status >/dev/null && /system/bin/sh $PUBLISHER ensure >/dev/null && printf '%s\n' '$complete' && exit $ack")
+ [[ $? == "$ack" && $response == "$confirmed" ]] || fail 'reconciliation unconfirmed; pending retained'
+else
+ # Reserve once, before dispatch. Later attempts can only run the same guard,
+ # never replay a bare start or replace an existing unconfirmed record.
+ if [[ $pending == no && ( $cmd == start || $cmd == ensure ) ]]; then
+  reserve_pending || fail 'cannot reserve start dispatch'
+ fi
+ response=$(shell_reply 30 "$identity_guard/system/bin/sh $SERVICE recover && { /system/bin/sh $PUBLISHER ensure >/dev/null || exit 1; printf '%s\n' '$complete' && exit $ack; }")
+ result=$?
+ if [[ $result == 2 && $response == "$refused" ]]; then fail 'recovery guard refused; pending retained'; fi
+ if [[ $result != "$ack" || $response != "$confirmed" ]]; then
+  printf '%s\n' 'private-adbd: recovery unconfirmed; pending retained for a guarded retry' >&2
+  exit 1
+ fi
 fi
-# EXACTLY ONE mutating dispatch. Persist a fail-closed latch BEFORE sending it,
-# including when the app kills this wrapper before a result can be returned.
-(set -C; printf '%s\n' unconfirmed >"$STATE/start.pending") || fail 'cannot reserve start dispatch'
-adb_local 30 -s "$endpoint" shell -T "/system/bin/sh $SERVICE start && /system/bin/sh $PUBLISHER ensure"
-result=$?
-[[ $result == 0 ]] || fail 'start/publication unconfirmed; inspect status before retrying'
-safe_file "$STATE/start.pending" 600 || fail 'unsafe pending state'
+read_pending
+if [[ $cmd == reconcile && $pending == no ]]; then exit 0; fi
+[[ $pending == yes ]] || fail 'pending state changed during dispatch'
 rm -f "$STATE/start.pending" || fail 'cannot clear confirmed dispatch'

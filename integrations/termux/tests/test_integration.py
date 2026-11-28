@@ -367,7 +367,7 @@ class PublisherProcess(PublisherFixture):
         self.assertEqual(record.read_text(),original)
 
     def test_real_core_watch_death_cannot_refresh_healthy(self):
-        # Reuse the frozen lifecycle's real /proc/ELF/lock fixture; no core edits.
+        # Reuse the lifecycle's real /proc/ELF/lock fixture.
         import importlib.util
         import signal
         path=SOURCE.parents[1]/'lifecycle/tests/test_service.py'
@@ -444,7 +444,7 @@ class Wrapper(unittest.TestCase):
         self.adblog=self.root/'adb.jsonl'
         shim=self.prefix/'bin/adb'
         shim.write_text('''#!/usr/bin/python3
-import json,os,sys
+import json,os,subprocess,sys
 from pathlib import Path
 root=Path(__file__).resolve().parents[4]
 args=sys.argv[1:]
@@ -453,16 +453,48 @@ except OSError: fd9=False
 with (root/'adb.jsonl').open('a') as f: f.write(json.dumps(dict(args=args,fd9=fd9,home=os.environ.get('HOME'),keys=os.environ.get('ADB_VENDOR_KEYS'),mdns=os.environ.get('ADB_MDNS_AUTO_CONNECT')))+'\\n')
 if 'keygen' in args:
  p=Path(args[-1]); p.write_text('fixture-key-not-cryptographic'); p.chmod(0o600); p.with_suffix('.pub').write_text('fixture-public'); p.with_suffix('.pub').chmod(0o600)
+elif args[-1]=='transport-id':
+ assert args[4:6]==['-s','127.0.0.1:37001']
+ transport=root/'transport.id'
+ print(transport.read_text() if transport.exists() else '73')
 elif 'get-state' in args: print('device')
 elif 'shell' in args:
  command=args[-1]
  if command=='ro.serialno' or command=='getprop ro.serialno': print((root/'actual.serial').read_text().strip())
  elif command=='-u' or command=='id -u': print((root/'actual.uid').read_text().strip())
- elif 'start' in command: sys.exit(int((root/'remote.code').read_text()))
+ elif '/system/bin/sh /data/local/tmp/private-adbd/service.sh ' in command:
+  if (root/'client.response').exists() and 'service.sh recover' in command:
+   sys.stdout.buffer.write((root/'client.response').read_bytes())
+   sys.exit(int((root/'client.code').read_text()))
+  command=command.replace('/system/bin/sh /data/local/tmp/private-adbd/', '/bin/sh '+str(root)+'/')
+  for probe, field in (('/system/bin/getprop ro.serialno','serial'),('/system/bin/id -u','uid')):
+   observed=root/('inline.'+field)
+   command=command.replace(probe,'cat '+str(observed if observed.exists() else root/('actual.'+field)))
+  sys.exit(subprocess.call(['/bin/sh','-c',command],stdin=subprocess.DEVNULL))
 '''); shim.chmod(0o700)
         (self.root/'actual.serial').write_text('test-serial\n')
         (self.root/'actual.uid').write_text('2000\n')
         (self.root/'remote.code').write_text('0')
+        (self.root/'publisher.code').write_text('0')
+        (self.root/'service.sh').write_text('''#!/bin/sh
+printf '%s\\n' "$1" >>"${0%/*}/remote.calls"
+case "$1" in
+ status) exit 0 ;;
+ recover)
+  [ ! -f "${0%/*}/delay" ] || sleep 1.5
+  r=$(cat "${0%/*}/remote.code")
+  if [ "$r" = 2 ] && [ ! -e "${0%/*}/legacy" ]; then
+   printf 'private-adbd-recover-v1:refused\\n'
+  fi
+  exit "$r" ;;
+ *) exit 99 ;;
+esac
+''')
+        (self.root/'health-publisher.sh').write_text('''#!/bin/sh
+[ "$1" = ensure ] || exit 99
+printf 'publisher ensure\\n' >>"${0%/*}/remote.calls"
+exit "$(cat "${0%/*}/publisher.code")"
+''')
         self.script=self.root/'private-adbd'
         text=(SOURCE/'private-adbd').read_text() if (SOURCE/'private-adbd').exists() else 'echo missing-wrapper >&2; exit 127\n'
         text=text.replace('/data/data/com.termux',str(self.app))
@@ -481,14 +513,142 @@ elif 'shell' in args:
     def rows(self):
         return [json.loads(line) for line in self.adblog.read_text().splitlines()] if self.adblog.exists() else []
 
-    def test_pair_and_status_never_dispatch_start(self):
+    def remote_calls(self):
+        log = self.root/'remote.calls'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def pending_record(self, data=b'unconfirmed\n'):
+        path = self.state/'start.pending'
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path
+
+    def test_reconcile_pending_stale_observation_is_silent_without_adb(self):
+        pending = self.pending_record()
+        self.assertEqual(pending.read_bytes(), b'unconfirmed\n')  # guardian's advisory read
+        pending.unlink()  # another confirmed reconciliation won before the call
+        # The absent case does not even require the native client or key home.
+        (self.prefix/'bin/adb').unlink()
+        result = self.call('reconcile-pending', '37001')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        self.assertTrue((self.state/'session.lock').exists())
+        self.assertFalse(pending.exists())
+        self.assertFalse((self.state/'port').exists())
+        self.assertFalse((self.state/'native-home').exists())
+        self.assertFalse(list(self.state.glob('.start.pending.*')))
+        self.assertEqual((self.rows(), self.remote_calls()), ([], []))
+
+    def test_reconcile_pending_requires_explicit_valid_port_and_config(self):
+        saved_port = self.state/'port'
+        saved_port.write_text('37001\n')
+        saved_port.chmod(0o600)
+        for args in ((), ('',), ('0',), ('65536',), ('37001;id',), ('127.0.0.1:37001',)):
+            with self.subTest(args=args):
+                result = self.call('reconcile-pending', *args)
+                self.assertEqual((result.returncode, result.stdout), (2, ''))
+                self.assertIn('requires one observed native TLS connection port', result.stderr)
+        result = self.call('reconcile-pending', '37001', extra={'TABLET_DAEMON_EXPECTED_SERIAL': 'wrong-device'})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('app/config identity mismatch', result.stderr)
+        self.assertFalse((self.state/'session.lock').exists())
+        self.assertEqual((self.rows(), self.remote_calls()), ([], []))
+
+    def test_reconcile_pending_refuses_malformed_or_symlink_latch(self):
+        for data in (b'', b'unconfirmed', b'unconfirmed\r\n', b'unconfirmed\nextra', b'uncon\0firmed\n'):
+            with self.subTest(data=data):
+                pending = self.pending_record(data)
+                result = self.call('reconcile-pending', '37001')
+                self.assertEqual((result.returncode, result.stdout), (2, ''))
+                self.assertIn('unknown pending state', result.stderr)
+                self.assertEqual(pending.read_bytes(), data)
+        pending.unlink()
+        target = self.state/'unrelated'
+        for is_dangling in (False, True):
+            with self.subTest(is_dangling=is_dangling):
+                if not is_dangling:
+                    target.write_bytes(b'unconfirmed\n')
+                    target.chmod(0o600)
+                pending.symlink_to(target)
+                result = self.call('reconcile-pending', '37001')
+                self.assertEqual((result.returncode, result.stdout), (2, ''))
+                self.assertIn('unknown pending state', result.stderr)
+                self.assertTrue(pending.is_symlink())
+                if not is_dangling:
+                    self.assertEqual(target.read_bytes(), b'unconfirmed\n')
+                    target.unlink()
+                pending.unlink()
+        self.assertEqual((self.rows(), self.remote_calls()), ([], []))
+
+    def test_reconcile_pending_observes_latch_only_after_existing_lock(self):
+        lock_path = self.state/'session.lock'
+        lock_path.touch(mode=0o600)
+        pending = self.pending_record(b'malformed\n')
+        with lock_path.open('rb') as held:
+            subprocess.run(['flock', '-n', str(held.fileno())], check=True, pass_fds=(held.fileno(),))
+            result = self.call('reconcile-pending', '37001')
+            self.assertEqual((result.returncode, result.stdout), (1, ''))
+            self.assertIn('another command is running', result.stderr)
+            pending.unlink()  # the current owner clears it before the retry
+        result = self.call('reconcile-pending', '37001')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        self.assertEqual((self.rows(), self.remote_calls()), ([], []))
+
+    def test_reconcile_pending_never_uses_flock_after_lock_open_failure(self):
+        (self.state/'session.lock').touch(mode=0o600)
+        tools = self.prefix/'bin'
+        stat = tools/'stat'
+        if stat.exists():
+            stat.rename(tools/'stat.previous')
+        stat.write_text('''#!/bin/bash
+source_stat=/usr/bin/stat
+[[ ! -x ${0%/*}/stat.previous ]] || source_stat=${0%/*}/stat.previous
+"$source_stat" "$@" || exit $?
+if [[ $3 == */session.lock ]]; then
+    # Simulate a path becoming unusable after the wrapper's validation.
+    rm -- "$3" && mkdir -- "$3"
+fi
+''')
+        stat.chmod(0o700)
+        flock = tools/'flock'
+        flock.write_text('#!/bin/bash\ntouch "$HOME/.config/tablet-daemon/flock.called"\n')
+        flock.chmod(0o700)
+        result = self.call('reconcile-pending', '37001')
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertIn('cannot open session lock', result.stderr)
+        self.assertFalse((self.state/'flock.called').exists())
+        self.assertEqual((self.rows(), self.remote_calls()), ([], []))
+
+    def test_reconcile_pending_canonical_uses_same_guard_as_start(self):
+        self.assertEqual(self.call('pair', '37002').returncode, 0)
+        prior_args = None
+        saved_port = self.state/'port'
+        for verb in ('start', 'reconcile-pending'):
+            with self.subTest(verb=verb):
+                self.adblog.unlink()
+                (self.root/'remote.calls').unlink(missing_ok=True)
+                pending = self.pending_record()
+                saved_port.write_text('39001\n')
+                saved_port.chmod(0o600)
+                result = self.call(verb, '37001', extra={'TABLET_DAEMON_EXPECTED_SERIAL': 'test-serial'})
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+                self.assertEqual(self.remote_calls(), ['recover', 'publisher ensure'])
+                self.assertFalse(pending.exists())
+                self.assertEqual(saved_port.read_text(), '37001\n' if verb == 'start' else '39001\n')
+                rows = self.rows()
+                self.assertTrue(all(not row['fd9'] for row in rows))
+                args = [row['args'] for row in rows]
+                self.assertFalse(any('keygen' in a or 'pair' in a for a in args))
+                if prior_args is None: prior_args = args
+                else: self.assertEqual(args, prior_args)
+
+    def test_pair_and_status_never_dispatch_recovery(self):
         self.assertEqual(self.call('pair','37002').returncode,0)
         rows=self.rows(); pair=[row['args'] for row in rows if 'pair' in row['args']]
         self.assertEqual(len(pair),1); self.assertEqual(pair[0][-1],'127.0.0.1:37002')
         self.assertFalse((self.state/'port').exists())
         self.adblog.unlink()
         self.assertEqual(self.call('status','37001').returncode,0)
-        self.assertFalse(any('service.sh start' in a for row in self.rows() for a in row['args']))
+        self.assertEqual(self.remote_calls(), ['status'])
         self.assertTrue(all(not row['fd9'] for row in self.rows()))
         for port in ('0','65536','-1','37001;id','127.0.0.1:37001'):
             self.assertEqual(self.call('start',port).returncode,2)
@@ -499,9 +659,11 @@ elif 'shell' in args:
         rows=self.rows(); commands=[row['args'] for row in rows]
         self.assertTrue(any('ro.serialno' in a or 'getprop ro.serialno' in a for a in commands))
         self.assertTrue(any('id -u' in a or '-u' in a for a in commands))
-        mutations=[a for a in commands if any('service.sh start' in v for v in a)]
+        mutations=[a for a in commands if any('service.sh recover' in v for v in a)]
         self.assertEqual(len(mutations),1)
-        self.assertEqual(mutations[0][-1],'/system/bin/sh /data/local/tmp/private-adbd/service.sh start && /system/bin/sh /data/local/tmp/private-adbd/health-publisher.sh ensure')
+        self.assertIn('/system/bin/sh /data/local/tmp/private-adbd/service.sh recover && { /system/bin/sh /data/local/tmp/private-adbd/health-publisher.sh ensure ', mutations[0][-1])
+        self.assertEqual(self.remote_calls(), ['recover', 'publisher ensure'])
+        self.assertTrue(all(a[4:6] == ['-t', '73'] for a in commands if 'shell' in a))
         self.assertTrue(all(not row['fd9'] for row in rows))
         for row in rows:
             self.assertEqual(row['mdns'],'0')
@@ -531,39 +693,129 @@ elif 'shell' in args:
         for field,value in [('actual.serial','wrong-device'),('actual.uid','0')]:
             original=(self.root/field).read_text(); (self.root/field).write_text(value+'\n')
             self.assertEqual(self.call('start','37001').returncode,2)
-            self.assertFalse(any('service.sh start' in a for row in self.rows() for a in row['args']))
+            self.assertEqual(self.remote_calls(), [])
             (self.root/field).write_text(original); self.adblog.unlink()
         self.assertEqual(self.call('start','37001',extra={'TABLET_DAEMON_EXPECTED_SERIAL':'other-device'}).returncode,2)
         self.assertEqual(self.rows(),[])
 
-    def test_ambiguous_dispatch_survives_wrapper_death_without_replay(self):
+    def test_ambiguous_dispatch_survives_wrapper_death_then_uses_only_guard(self):
         import time
-        shim=self.prefix/'bin/adb'
-        shim.write_text(shim.read_text().replace("elif 'start' in command: sys.exit", "elif 'start' in command:\n  import time; time.sleep(1.5)\n  sys.exit"))
+        delay = self.root/'delay'; delay.touch()
         p=subprocess.Popen(['/bin/bash',str(self.script),'start','37001'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         end=time.monotonic()+5
-        while time.monotonic()<end and not any('service.sh start' in a for row in self.rows() for a in row['args']): time.sleep(.02)
-        self.assertIsNone(p.poll(),'wrapper should be awaiting mutating dispatch')
+        while time.monotonic()<end and self.remote_calls() != ['recover']: time.sleep(.02)
+        self.assertEqual(self.remote_calls(), ['recover'])
+        self.assertIsNone(p.poll(),'wrapper should be awaiting the guarded dispatch')
         p.kill(); p.wait(timeout=3)
-        time.sleep(1.7)  # the bounded native shim exits itself, never killed by PID
-        r=self.call('start','37001')
-        self.assertEqual(r.returncode,2,r.stdout+r.stderr)
-        self.assertEqual(sum('service.sh start' in a for row in self.rows() for a in row['args']),1)
-        self.assertTrue((self.state/'start.pending').exists())
-        self.assertEqual(self.call('reconcile','37001').returncode,0)
+        self.assertEqual((self.state/'start.pending').read_bytes(), b'unconfirmed\n')
+        with (self.state/'session.lock').open('rb') as lock:
+            subprocess.run(['flock','-n',str(lock.fileno())], check=True, pass_fds=(lock.fileno(),))
+        time.sleep(1.7)  # fixture's already-dispatched remote command may complete
+        delay.unlink()
+        r=self.call('ensure','37001')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        self.assertEqual(self.remote_calls(), ['recover', 'publisher ensure', 'recover', 'publisher ensure'])
         self.assertFalse((self.state/'start.pending').exists())
+        self.assertFalse(any('service.sh start' in a for row in self.rows() for a in row['args']))
+        self.assertEqual(sum('keygen' in row['args'] for row in self.rows()), 1)
 
-    def test_mutating_failure_is_safety_pause_not_replay(self):
-        for code in (1,2,4,124,255):
-            with self.subTest(code=code):
+    def test_guard_exit_codes_and_legacy_manager_never_fall_back_to_start(self):
+        for code, legacy, publisher, expected in ((1, False, 0, 1), (2, False, 0, 2),
+                                                   (2, True, 0, 1), (0, False, 2, 1)):
+            with self.subTest(code=code, legacy=legacy, publisher=publisher):
                 (self.root/'remote.code').write_text(str(code))
-                r=self.call('start','37001'); self.assertEqual(r.returncode,2,r.stdout+r.stderr)
-                self.assertEqual(sum('service.sh start' in a for row in self.rows() for a in row['args']),1)
-                self.assertEqual(self.call('start','37001').returncode,2)
-                self.assertEqual(sum('service.sh start' in a for row in self.rows() for a in row['args']),1)
+                (self.root/'publisher.code').write_text(str(publisher))
+                if legacy: (self.root/'legacy').touch()
+                else: (self.root/'legacy').unlink(missing_ok=True)
+                r=self.call('start','37001'); self.assertEqual(r.returncode,expected,r.stdout+r.stderr)
+                self.assertEqual(self.remote_calls(), ['recover', 'publisher ensure'] if code == 0 else ['recover'])
+                self.assertEqual((self.state/'start.pending').read_bytes(), b'unconfirmed\n')
+                (self.root/'publisher.code').write_text('0')
                 self.assertEqual(self.call('reconcile','37001').returncode,0)
-                self.adblog.unlink()
+                self.assertEqual(self.remote_calls()[-3:], ['status','status','publisher ensure'])
+                self.assertFalse((self.state/'start.pending').exists())
+                (self.root/'remote.calls').unlink()
+
+    def test_only_exact_marker_plus_explicit_shell_exit_can_complete_or_refuse(self):
+        # Provision only through the existing explicit pairing path in this fixture.
+        self.assertEqual(self.call('pair','37002').returncode,0)
+        complete=b'private-adbd-recover-v1:complete\n'
+        refused=b'private-adbd-recover-v1:refused\n'
+        for raw, code, expected in ((b'', 2, 1), (refused, 2, 2), (refused, 124, 1),
+                                    (refused + b'\0', 2, 1), (refused + b'\n', 2, 1),
+                                    (complete, 0, 1), (complete, 124, 1), (complete, 255, 1),
+                                    (complete.rstrip(b'\n'), 42, 1), (complete, 42, 0)):
+            with self.subTest(raw=raw,code=code):
+                (self.root/'client.response').write_bytes(raw)
+                (self.root/'client.code').write_text(str(code))
+                for verb in ('ensure', 'reconcile-pending'):
+                    with self.subTest(verb=verb):
+                        pending = self.pending_record()
+                        before = pending.stat()
+                        result=self.call(verb,'37001')
+                        self.assertEqual((result.returncode,result.stdout),(expected,''),result.stderr)
+                        if expected:
+                            self.assertEqual(pending.read_bytes(), b'unconfirmed\n')
+                            self.assertTrue(os.path.samestat(before, pending.stat()))
+                        else:
+                            self.assertFalse(pending.exists())
+        self.assertEqual(self.remote_calls(), [], 'the client-response fixture does not execute a mutation')
+
+    def test_unknown_pending_bytes_block_controls_and_stay_unchanged(self):
+        for raw in (b'', b'unconfirmed', b'unconfirmed\r\n', b'unconfirmed\nextra', b'uncon\0firmed\n'):
+            with self.subTest(raw=raw):
+                pending=self.pending_record(raw)
+                for cmd in ('start', 'ensure', 'reconcile'):
+                    self.assertEqual(self.call(cmd,'37001').returncode,2)
+                self.assertEqual(self.call('enable').returncode,2)
+                self.assertIn('pending=unknown',self.call('status','--raw').stdout)
+                self.assertEqual(pending.read_bytes(),raw)
+                self.assertEqual(self.rows(),[])
+
+    def test_pending_recovery_does_not_provision_a_replacement_key(self):
+        pending=self.pending_record()
+        self.assertEqual(self.call('ensure','37001').returncode,2)
+        self.assertFalse((self.state/'native-home').exists())
+        self.assertEqual(pending.read_bytes(),b'unconfirmed\n')
+        self.assertEqual(self.rows(),[])
+
+    def test_pending_publication_never_replaces_an_existing_unknown_record(self):
+        # Insert a conflicting record just before the wrapper's atomic publish.
+        mv=self.prefix/'bin/mv'
+        mv.write_text('''#!/bin/bash
+src=${@: -2:1}; dest=${@: -1}
+cmp -s "$src" <(printf 'unconfirmed\\n') || exit 99
+printf 'unexpected\\n' >"$dest"
+exec /usr/bin/mv "$@"
+''')
+        mv.chmod(0o700)
+        result=self.call('start','37001')
+        self.assertEqual(result.returncode,2,result.stdout+result.stderr)
+        self.assertEqual((self.state/'start.pending').read_bytes(),b'unexpected\n')
+        self.assertEqual(list(self.state.glob('.start.pending.*')),[])
+        self.assertEqual(self.remote_calls(),[])
+
+    def test_recovery_never_falls_back_to_an_unpinned_or_ambiguous_transport(self):
+        for response in ('', '0', '73\n74', 'other-device', '73;id'):
+            with self.subTest(response=response):
+                (self.root/'transport.id').write_text(response)
+                self.assertEqual(self.call('start','37001').returncode,1)
+                self.assertFalse(any('shell' in row['args'] for row in self.rows()))
+                self.assertFalse((self.state/'start.pending').exists())
+
+    def test_recovery_checks_identity_again_in_the_mutating_shell(self):
+        self.assertEqual(self.call('pair','37002').returncode,0)
+        pending=self.pending_record()
+        for field, replacement in (('serial', 'replaced-device\n'), ('uid', '0\n'), ('uid', '2000\n\n')):
+            with self.subTest(field=field, replacement=replacement):
+                path=self.root/('inline.'+field)
+                path.write_text(replacement)
+                result=self.call('ensure','37001')
+                self.assertEqual(result.returncode,2,result.stdout+result.stderr)
+                self.assertEqual(self.remote_calls(),[])
+                self.assertEqual(pending.read_bytes(),b'unconfirmed\n')
+                path.unlink()
 
     @staticmethod
     def boot_ms():
@@ -601,6 +853,7 @@ elif 'shell' in args:
         import shlex
         prefs = self.guardian_state(phase='safety_paused', paused=True)
         previous = prefs.read_bytes()
+        pending = self.pending_record()
         called = self.root/'am.args'
         am = self.prefix/'bin/am'
         am.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {shlex.quote(str(called))}\n'
@@ -612,6 +865,7 @@ elif 'shell' in args:
         self.assertEqual(called.read_text().splitlines(), ['start', '--user', '0', '-n',
                          'com.termux/.app.TermuxActivity', '-a', 'com.termux.action.PRIVATE_ADB_AUTOSTART_ENABLE'])
         self.assertEqual(prefs.read_bytes(), previous)
+        self.assertEqual(pending.read_bytes(), b'unconfirmed\n')
         self.assertEqual(self.rows(), [])
 
     def test_enable_does_not_treat_saved_healthy_state_as_active_recovery(self):
@@ -695,7 +949,7 @@ elif 'shell' in args:
         guardian.chmod(0o700)
         result = self.call('reconnect')
         self.assertEqual((result.returncode, result.stdout), (2, ''))
-        self.assertEqual(result.stderr, 'The last start is unconfirmed. Verify the service over USB, then follow the private-adbd reconcile procedure.\n')
+        self.assertEqual(result.stderr, 'Automatic recovery is paused. Run private-adbd enable and confirm in Termux.\n')
         self.assertEqual(pending.read_text(), 'unconfirmed\n')
         self.assertEqual(self.rows(), [])
 
@@ -801,19 +1055,21 @@ elif 'shell' in args:
                 self.assertIn(f'health={expected} pending=no', result.stdout)
                 self.assertEqual(self.rows(), [])
 
-    def test_reconnect_is_idempotent_when_healthy_and_refuses_pending(self):
+    def test_reconnect_is_idempotent_when_healthy_unless_pending_needs_guardian(self):
+        import shlex
         self.heartbeat()
         result = self.call('reconnect')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((result.stdout, result.stderr), ('Private ADB is already healthy on this phone.\n', ''))
-        pending = self.state/'start.pending'
-        pending.write_text('unconfirmed\n')
-        pending.chmod(0o600)
+        pending = self.pending_record()
+        guardian = self.prefix/'bin/am'
+        guardian.write_text(f'#!/bin/sh\nrm {shlex.quote(str(pending))}\n')
+        guardian.chmod(0o700)
         result = self.call('reconnect')
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual((result.stdout, result.stderr), ('', 'The last start is unconfirmed. Verify the service over USB, then follow the private-adbd reconcile procedure.\n'))
-        self.assertEqual(pending.read_text(), 'unconfirmed\n')
-        self.assertEqual(self.rows(), [])
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, 'Private ADB is healthy on this phone.\n', ''))
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.rows(), [], 'reconnect requests the guardian, not the native channel')
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)

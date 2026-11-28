@@ -95,6 +95,14 @@ load() {
  case "$role" in child) expected=$DHEX ;; *) expected=$SHEX ;; esac
  [ "$ex" = "$expected" ] || return 2
  case "$b" in ????????-????-????-????-????????????) ;; *) return 2 ;; esac
+ if [ "${canonical_recovery-}" = yes ]; then
+  case "$p" in 0*|*[!0-9]*) return 2 ;; esac
+  case "$st" in 0*|*[!0-9]*) return 2 ;; esac
+  case "$b" in *[!0-9a-f-]*) return 2 ;; esac
+  boot_digits=$(printf '%s' "$b" | tr -d '-')
+  [ "${#boot_digits}" -eq 32 ] || return 2
+  [ "$(hex <"$record")" = "$(printf '%s %s %s %s %s %s %s\n' "$p" "$st" "$b" "$ex" "$cmd" "$uid" "$ctx" | hex)" ] || return 2
+ fi
  return 0
 }
 # Result 0 exact live identity, 1 gone/old boot/proven PID reuse, 2 unknown.
@@ -253,9 +261,22 @@ cleanup_watch() {
  exec 8>&-
 }
 watch() {
+ # Keep the caller's exact control-lock OFD until admission is published.
+ # A lost client cannot let stop overtake the guarded detached watch.
+ guarded_watch=${PRIVATE_ADBD_GUARDED_WATCH:-no}
+ unset PRIVATE_ADBD_GUARDED_WATCH
+ if [ "$guarded_watch" = yes ]; then
+  [ "$(readlink /proc/$$/fd/7 2>/dev/null)" = "$BASE/v2.control.lock" ] || fail 'guarded watch missing control FD'
+  toybox flock -n 7 7>&7 || fail 'guarded watch requires control lock'
+ fi
  exec 9>>"$BASE/v2.watch.lock"
  toybox flock -n 9 9>&9 || exit 0
  birth_lock
+ if [ "$guarded_watch" = yes ]; then
+  recover_snapshot admitted >/dev/null; admission=$?
+  unset canonical_recovery
+  [ "$admission" -eq 3 ] || return 1
+ fi
  # Never replace a live mismatched watch state.
  if load watch; then
   identity; result=$?
@@ -268,6 +289,7 @@ watch() {
  [ ! -f "$BASE/v2.failure" ] || fail 'latched failure; explicit restart required'
  mine=$(stamp "$$") || fail 'watch starttime unavailable'
  write_record watch "$$" "$mine" || fail 'watch state publication'
+ if [ "$guarded_watch" = yes ]; then exec 7>&-; fi
  exec 8>&-
  trap cleanup_watch EXIT
  trap 'exit 0' INT TERM
@@ -374,12 +396,48 @@ status_snapshot() {
  [ "$child_state" != exact ] || return 1
  return 3
 }
+recover_snapshot() {
+ canonical_recovery=yes
+ status_snapshot; observed=$?
+ case "$observed" in
+  2) fail 'latched failure; use restart after repair' ;;
+  4) fail 'unknown or invalid process state' ;;
+ esac
+ # The snapshot already proved this gate; it may exec into the child before a
+ # second identity read. Neither phase authorizes another watch.
+ [ "$child_state" != gate ] || return 1
+ # A detached gate can outlive an interrupted watch before child publication.
+ # After exec, the gate record remains but its exact child owns that birth.
+ if load gate; then
+  if [ "$child_state:$p:$st:$b" != "exact:$cp:$cs:$BOOT" ]; then
+   identity; gate_result=$?
+   case "$gate_result" in 0) return 1 ;; 1) ;; *) fail 'unknown gate identity' ;; esac
+  fi
+ else
+  [ "$?" -eq 1 ] || fail 'invalid gate state'
+ fi
+ [ "$observed" -ne 0 ] || return 0
+ idle_lock=no
+ # 'admitted' is internal: watch already holds FD9 itself under birth lock.
+ [ "${1-}" != admitted ] || idle_lock=yes
+ [ "$observed" -eq 3 ] && [ "$locked" = "$idle_lock" ] || return 1
+ case "$watch_state:$child_state" in
+  absent:absent|absent:dead|dead:absent|dead:dead)
+   no_untracked
+   return 3 ;;
+  *) return 1 ;;
+ esac
+}
 status() {
  # Snapshot state under the publication lock; missing during rename/removal is
  # a transition, not corrupt state. Never hold this lock across polling sleeps.
  exec 8>>"$BASE/v2.birth.lock"
  if toybox flock -n 8 8>&8; then
-  status_snapshot; status_result=$?
+  if [ "${1-}" = recover ]; then
+   recover_snapshot; status_result=$?
+  else
+   status_snapshot; status_result=$?
+  fi
  else
   printf 'watch=transition child=transition birth=busy\n'
   status_result=1
@@ -388,16 +446,29 @@ status() {
  return "$status_result"
 }
 start() {
- status; r=$?
- [ "$r" -ne 0 ] || return 0
- [ "$r" -ne 4 ] || fail 'unknown process state'
- [ ! -f "$BASE/v2.failure" ] || fail 'latched failure; use restart after repair'
+ if [ "${1-}" = recover ]; then
+  status recover >/dev/null; r=$?
+  [ "$r" -eq 3 ] || return "$r"
+ else
+  status; r=$?
+  [ "$r" -ne 0 ] || return 0
+  [ "$r" -ne 4 ] || fail 'unknown process state'
+  [ ! -f "$BASE/v2.failure" ] || fail 'latched failure; use restart after repair'
+ fi
  n=0
  while [ "$n" -lt 15 ]; do
-  # Helpers of a killed watch may briefly retain FD9: retry the contender.
-  toybox setsid "$SH" "$SELF" watch 7>&- </dev/null >/dev/null 2>&1 &
+  # Explicit start retries the contender; guarded recovery dispatches once.
+  if [ "${1-}" != recover ]; then
+   PRIVATE_ADBD_GUARDED_WATCH=no toybox setsid "$SH" "$SELF" watch 7>&- </dev/null >/dev/null 2>&1 &
+  elif [ "$n" -eq 0 ]; then
+   PRIVATE_ADBD_GUARDED_WATCH=yes toybox setsid "$SH" "$SELF" watch 7>&7 </dev/null >/dev/null 2>&1 &
+  fi
   sleep 1
-  status; r=$?
+  if [ "${1-}" = recover ]; then
+   status recover >/dev/null; r=$?
+  else
+   status; r=$?
+  fi
   [ "$r" -ne 0 ] || return 0
   [ "$r" -ne 2 ] || return 2
   [ "$r" -ne 4 ] || return 4
@@ -429,23 +500,38 @@ stop() {
  exec 8>&- 9>&-
  printf 'stopped\n'
 }
-[ "$#" -eq 1 ] || fail 'usage: service.sh start|status|stop|restart|watch'
+[ "$#" -eq 1 ] || fail 'usage: service.sh start|recover|status|stop|restart|watch'
+control_lock() {
+ exec 7>>"$BASE/v2.control.lock"
+ control_wait=0
+ until toybox flock -n 7 7>&7; do
+  if [ "$control_wait" -ge "$1" ]; then
+   if [ "$1" -eq 0 ]; then printf 'v2: control operation busy\n' >&2
+   else printf 'v2: control operation timed out\n' >&2
+   fi
+   return 1
+  fi
+  sleep 1; control_wait=$((control_wait + 1))
+ done
+}
+# The marker belongs to the new guard, never to a client or legacy manager's exit 2.
+if [ "$1" = recover ]; then
+ (preflight; control_lock 0 && start recover)
+ recovery_result=$?
+ if [ "$recovery_result" -eq 2 ]; then printf 'private-adbd-recover-v1:refused\n'; fi
+ exit "$recovery_result"
+fi
 preflight
 case "$1" in
  _child) child_gate ;;
  watch) watch ;;
  status) status ;;
  start|stop|restart)
-  exec 7>>"$BASE/v2.control.lock"
-  control_wait=0
-  until toybox flock -n 7 7>&7; do
-   [ "$control_wait" -lt 20 ] || { printf 'v2: control operation timed out\n' >&2; exit 1; }
-   sleep 1; control_wait=$((control_wait + 1))
-  done
+  control_lock 20 || exit 1
   case "$1" in
    start) start ;;
    stop) stop ;;
    restart) stop && { rm -f "$BASE/v2.failure"; start; } ;;
   esac ;;
- *) fail 'usage: service.sh start|status|stop|restart|watch' ;;
+ *) fail 'usage: service.sh start|recover|status|stop|restart|watch' ;;
 esac

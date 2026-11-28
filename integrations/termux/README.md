@@ -77,9 +77,22 @@ remove it from an older tablet setup that still uses it.
 Within `autostart.json`, update only `managerPath` to the new command path;
 retain the existing identity, enabled setting and heartbeat path.
 
+For guarded pending recovery, update `service.sh` **first**, then the Termux
+wrapper, then the guardian APK. Keep recovery disabled during the upgrade.
+The new manager still supports the prior wrapper's `start` and `status`. A
+new wrapper with an old manager retains pending and returns retryable (there
+is no fallback to `start`). For a healthy heartbeat with a possibly pending
+start, the matching guardian calls `reconcile-pending <observed TLS port>`, not
+`start`. Install a wrapper with that verb before enabling the matching APK.
+The guardian treats wrapper exit 1 and a wrapper-process timeout as transient;
+only exit 2 is a safety refusal. An older guardian may skip healthy-plus-pending
+or pause on a wrapper-process timeout.
+The upgrade does not clear an existing Stop or safety pause; use the existing
+Enable confirmation after verifying the complete set.
+
 The Termux Bash wrapper and shell-owned daemon ELF are both named `private-adbd`
 but have different paths and interfaces: the wrapper above takes
-`status|reconnect|enable|disable|start|ensure|reconcile|pair`; `/data/local/tmp/private-adbd/private-adbd`
+`status|reconnect|enable|disable|start|ensure|reconcile-pending|reconcile|pair`; `/data/local/tmp/private-adbd/private-adbd`
 is the existing daemon binary, not the Termux command.
 
 ### Safe deployment responsibilities
@@ -137,6 +150,9 @@ diagnostic through authenticated system ADB.
 confirmation. `disable` saves the automatic recovery Stop state through the
 existing Termux service without stopping private-adbd. Use the Termux `am`
 command shipped with your setup; no separate recovery script is required.
+An exact unconfirmed start does not prevent `enable` from opening its
+confirmation, and opening the dialog does not modify the pending record or
+stored flags. Unknown pending state blocks Enable.
 
 `reconnect` does not restart a healthy daemon. If recovery is necessary, it
 asks the Termux recovery service to start once and waits about 75 seconds for a fresh
@@ -147,11 +163,12 @@ recovery. If the request returns without confirmation, the command continues
 to check local health through the original deadline. If the guardian is still
 waiting to retry, the command shows when to check again. The command does not
 enable a stopped or paused guardian, reset its retry timer, or send another
-start request. If a start is unconfirmed, verify
-the service through an independent USB connection and follow the explicit
-`reconcile` procedure below. Do not delete the pending record.
+start request. A healthy heartbeat with an unconfirmed start still needs
+reconciliation. The guardian can reconcile it over its existing paired native
+TLS channel; do not delete the pending record.
 
 Install the Termux `android-tools`, Bash, coreutils and `flock` dependencies.
+The ADB client must support `transport-id`, `-t` and raw shell-v2 (`shell -T`).
 Pair **once, explicitly** using the pairing port in Android Wireless debugging;
 enter the pairing code only at the local prompt. The pairing port and connection
 port are different. Substitute observed ports for these shell variables:
@@ -186,21 +203,40 @@ network implementation. Do not reuse an unverified pre-existing 5038 server.
 Every ADB invocation closes the wrapper's flock FD 9 before execution.
 
 Before any remote control, `ro.serialno` must match the required app-private
-serial and `id -u` must be exactly 2000. The **one mutating dispatch** is fixed:
+serial and `id -u` must be exactly 2000. ADB transport ID pins those probes and
+the dispatch to the same connected transport; a replacement at the same port
+requires new probes. The dispatch rechecks both identities in the mutating
+shell itself before calling `service.sh recover`, then `health-publisher.sh ensure`
+only if the guard succeeds. The native TLS port still comes from the trusted
+guardian or Android Wireless debugging UI, not from ADB's generic online state.
+Recovery never issues plain `start`, `stop`, or `restart`. An exact
+healthy daemon is left running; only the manager's exact stopped check can
+authorize a launch.
 
-```sh
-/system/bin/sh /data/local/tmp/private-adbd/service.sh start && /system/bin/sh /data/local/tmp/private-adbd/health-publisher.sh ensure
-```
+A 0600 `start.pending` file containing exactly `unconfirmed` plus LF is
+published atomically before dispatch. It survives wrapper kill, timeout or an
+uncertain response. A retry reuses the existing paired key and runs the
+same guard. Pending is cleared only on the exact `private-adbd-recover-v1:complete`
+line and its matching shell-v2 terminal status, after successful manager and
+publisher results. This is not a journal/fsync guarantee across power loss.
 
-Transport/candidate failures before dispatch return 1. Configuration/identity
-failures, or any ambiguous/failing mutating result, return 2, which this APK
-maps to its existing safety pause. Success returns 0.
+For `start` and `ensure`, wrapper exit 0 means confirmed completion. Exit 1 is
+retryable: busy or transitional state, transport errors, timeouts, or any unconfirmed command or
+publisher result. Exit 2 means local safety refusal (including unknown pending
+bytes or an identity mismatch) or the exact `private-adbd-recover-v1:refused`
+line with the manager's shell-v2 failure status. An ADB client exit code alone
+does not prove either outcome.
 
-A 0600 `start.pending` latch is reserved *before* dispatch. It survives wrapper
-kill, timeout, or an uncertain response and prevents subsequent automatic
-`start`/`ensure` replay, including a later APK recovery window. Only a confirmed
-successful dispatch clears it automatically. This is not a journal/fsync or
-transactional execution guarantee across power loss.
+`reconcile-pending <native TLS connection port>` is the guardian's fixed
+pending-only verb. It requires an explicit observed port and does not use or
+update the saved port. It checks the existing app configuration and reads
+`start.pending` under the same `session.lock` as `start` and `ensure` (creating
+the lock file on first use if needed). If the latch is already gone, it exits
+0 silently, without requiring the ADB client,
+opening a connection, or dispatching anything. A canonical latch takes the
+same authenticated `recover` path as `start`; malformed or unsafe latch state
+exits 2, and lock contention or an unconfirmed attempt exits 1. This verb
+never reserves a new latch. The guardian consumes only the exit status.
 
 After an uncertain result, inspect status, repair separately if needed, and use
 this **explicit operator action**, which does not start/restart the daemon:
@@ -210,12 +246,12 @@ private-adbd status "$TLS_CONNECTION_PORT"
 private-adbd reconcile "$TLS_CONNECTION_PORT"
 ```
 
-`reconcile` executes only `service.sh status && health-publisher.sh ensure` and
-clears pending only on success. If status is stopped, failed or unknown, the
-latch remains; diagnose the frozen base service through its own reviewed CLI.
-Do not delete the latch just to retry blindly. After successful reconciliation,
-use the fork's existing Enable confirmation to clear `safetyPaused` (or
-`userStopped`); reconciliation does not silently re-enable its guardian.
+`reconcile` runs only `service.sh status` followed by `health-publisher.sh ensure`
+and clears pending only on confirmed success. If status is stopped, failed or
+unknown, pending remains; diagnose the base service through its own reviewed
+CLI. Do not delete the pending record. To clear `safetyPaused` or `userStopped`,
+use the fork's existing Enable confirmation; reconciliation does not silently
+re-enable its guardian.
 
 ## Independent shell-owned publisher
 
@@ -288,9 +324,10 @@ python3 -m unittest discover -s integrations/termux/tests -v
 The fixtures adapt fixed Android paths, UID/context and clock only inside their
 private scratch copies. They exercise real /proc identities, ELF processes,
 kernel flocks, detach/signal/staleness, mksh exclusive writes, toybox timeout,
-canonical status parsing, byte-canonical serial rejection, ADB argv/env/FDs,
-and no-replay after a killed bootstrap. A smoke test calls the **unmodified
-frozen lifecycle's** own real-process fixture, kills its watch and checks that
+canonical status parsing, byte-canonical serial/pending rejection, ADB
+argv/env/FDs, exact terminal acknowledgement, and guarded recovery after a
+killed bootstrap. A smoke test calls the lifecycle's real-process fixture,
+kills its watch and checks that
 the separate publisher can no longer refresh healthy for its surviving child.
 
 ADB and run-as are fixture shims: these tests are **not** acceptance of APK
