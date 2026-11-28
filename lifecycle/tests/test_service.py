@@ -254,6 +254,25 @@ class ServiceTests(unittest.TestCase):
         sleeper.kill(); sleeper.wait()
 
 
+    def test_watch_pid_with_newer_birth_does_not_block_recovery(self):
+        self.assertEqual(self.call('start').returncode, 0)
+        fields = (self.base / 'v2.watch').read_text().split()
+        self.assertEqual(self.call('stop').returncode, 0)
+        with subprocess.Popen(['/bin/sleep', '12']) as replacement:
+            try:
+                birth = int(Path('/proc', str(replacement.pid), 'stat').read_text().rsplit(') ', 1)[1].split()[19])
+                record = self.base / 'v2.watch'
+                fields[:2] = [str(replacement.pid), str(birth - 1)]
+                record.write_text(' '.join(fields) + '\n')
+                record.chmod(0o600)
+                result = self.call('start')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.await_running()
+                self.assertIsNone(replacement.poll(), 'a reused PID must not be signalled')
+            finally:
+                if replacement.poll() is None:
+                    replacement.terminate()
+
     def test_old_run_lock_is_untouched(self):
         old = self.base / 'run.lock'
         old.mkdir()

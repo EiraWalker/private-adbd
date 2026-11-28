@@ -97,7 +97,7 @@ load() {
  case "$b" in ????????-????-????-????-????????????) ;; *) return 2 ;; esac
  return 0
 }
-# Result 0 exact live identity, 1 dead/old boot, 2 live but mismatched/unknown.
+# Result 0 exact live identity, 1 gone/old boot/proven PID reuse, 2 unknown.
 known_dead() {
  [ "$b" = "$BOOT" ] || return 0
  [ -d "/proc/$p" ] || return 0
@@ -109,7 +109,20 @@ identity_snapshot() {
  [ "$b" = "$BOOT" ] || return 1
  [ -d "/proc/$p" ] || return 1
  actual_stamp=$(stamp "$p") || { known_dead && return 1; return 2; }
- [ "$actual_stamp" = "$st" ] || return 2
+ if [ "$actual_stamp" != "$st" ]; then
+  # A strictly newer kernel birth on this boot proves the recorded process
+  # is gone. Same-birth identity mismatches, malformed data and future
+  # records still fail closed. Never signal the process occupying this PID.
+  for birth in "$actual_stamp" "$st"; do
+   case "$birth" in ''|0*|*[!0-9]*) return 2 ;; esac
+  done
+  # Compare decimal strings without mksh int32 or awk floating-point limits.
+  LC_ALL=C awk -v new="$actual_stamp" -v old="$st" 'BEGIN {
+   exit !(length(new) > length(old) ||
+          (length(new) == length(old) && ("d" new) > ("d" old)))
+  }' && return 1
+  return 2
+ fi
  [ "$(readlink "/proc/$p/exe" | tr -d '\n' | hex)" = "$ex" ] || return 2
  [ "$(hex <"/proc/$p/cmdline")" = "$cmd" ] || return 2
  [ "$(awk '/^Uid:/ {print $2 ":" $3 ":" $4 ":" $5}' "/proc/$p/status")" = "$uid:$uid:$uid:$uid" ] || return 2
