@@ -2,7 +2,7 @@
 
 **Private ADB for Android at fixed `127.0.0.1:27184`, with optional supervision and startup integration.**
 
-![License: MIT](https://img.shields.io/badge/license-MIT-2563eb)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red)](LICENSE)
 ![Go: 1.25+](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white)
 ![Target: Linux arm64 / Android shell](https://img.shields.io/badge/target-Android%20shell-3DDC84?logo=android&logoColor=white)
 
@@ -313,4 +313,4 @@ Do not include device identifiers, endpoint addresses, keys, or unredacted opera
 
 ## License
 
-[MIT](LICENSE). Copyright (c) 2026 EiraWalker.
+[MITNC-1.0](LICENSE). Copyright (c) 2026 EiraWalker.

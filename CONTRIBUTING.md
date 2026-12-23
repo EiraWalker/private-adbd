@@ -73,8 +73,8 @@ Use short, factual descriptions.
 Explain the violated invariant and how the regression test exercises it.
 Follow [docs/SECURITY.md](docs/SECURITY.md) for suspected vulnerabilities.
 
-New private-adbd code must remain compatible with the repository's MIT license.
+New private-adbd code must remain compatible with the repository's MITNC-1.0 license.
 Preserve separately identified upstream notices in optional integration source
 packages. In particular, imported Termux material in
 `integrations/termux/maintenance-api/` retains its declared upstream license;
-do not label that material MIT or change the core daemon's MIT license.
+do not label that material MIT or change the core daemon's MITNC-1.0 license.

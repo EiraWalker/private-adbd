@@ -112,7 +112,7 @@ No Android build or device operation is part of this source migration.
 
 ## License and provenance
 
-The private-adbd repository's [MIT license](../../../LICENSE) is unchanged;
+The private-adbd repository's [MITNC-1.0 license](../../../LICENSE) applies to original private-adbd material;
 new packaging documentation and tests follow it. Imported historical Termux
 source, the existing-service diff and the baseline test fixture retain their
 original provenance. [LICENSE.termux.md](LICENSE.termux.md) preserves the original
