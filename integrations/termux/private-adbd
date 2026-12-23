@@ -31,12 +31,14 @@ retry() { printf 'private-adbd: %s\n' "$*" >&2; exit 1; }
 usage() {
  printf '%s\n' 'Daily use:' \
   "private-adbd status                           # show health on this $device_label" \
-  'private-adbd reconnect                        # recover and wait for local health' \
+  'private-adbd reconnect                        # recover; offer re-pairing if Android rejects the key' \
+  'private-adbd restart                          # same as reconnect; do not stop a healthy daemon' \
   'private-adbd enable                           # open the recovery confirmation' \
   'private-adbd disable                          # turn off recovery without stopping the service' \
   '' 'Advanced:' \
   'private-adbd status --raw                     # show the machine-readable snapshot' \
   'private-adbd status <native TLS connection port>  # live shell diagnostic' \
+  'private-adbd reconnect <native TLS connection port> # use the current port from Android Wireless debugging' \
   'private-adbd start|ensure [native TLS connection port]' \
   'private-adbd reconcile-pending <native TLS connection port>  # recover only an existing pending start' \
   "private-adbd reconcile <connection port>     # read status; ${PUBLISHER:+ensure publisher; }clear pending" \
@@ -44,9 +46,17 @@ usage() {
   'Only 127.0.0.1; no port scanning or automatic pairing.'
 }
 cmd=${1:-help}
-case "$cmd" in help|-h|--help) usage; exit 0 ;; start|ensure|status|reconnect|enable|disable|reconcile|reconcile-pending|pair) ;; *) fail 'Unknown command. Run private-adbd help.' ;; esac
+case "$cmd" in help|-h|--help) usage; exit 0 ;; start|ensure|status|reconnect|restart|enable|disable|reconcile|reconcile-pending|pair|pair-existing) ;; *) fail 'Unknown command. Run private-adbd help.' ;; esac
 (( $# <= 2 )) || fail 'too many arguments'
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 > 0 && 10#$1 < 65536 )); }
+manual_port=no
+if [[ ( $cmd == reconnect || $cmd == restart ) && $# == 2 ]]; then
+ valid_port "$2" || fail "$cmd requires the current native TLS connection port, not a pairing port or host:port"
+ manual_port=yes
+fi
+if [[ $cmd == pair-existing ]]; then
+ [[ $# == 2 ]] && valid_port "$2" || fail 'pair-existing requires one pairing port'
+fi
 if [[ $cmd == reconcile-pending || ( $build_profile == tablet && $cmd == start ) ]]; then
  [[ $# == 2 ]] && valid_port "$2" || fail "$cmd requires one observed native TLS connection port"
 fi
@@ -107,9 +117,11 @@ read_pending() {
  if [[ $build_profile == tablet ]]; then
   local file="$STATE/start.pending" before after data expected
   pending_id=
-  # Only ENOENT (Termux GNU stat, C locale) is a successful absence.
+  # Only ENOENT (GNU stat/statx, C locale) is a successful absence.
   if ! before=$(stat -c '%F:%u:%a:%h:%s:%d:%i' -- "$file" 2>&1); then
-   [[ $before != "stat: cannot stat '$file': No such file or directory" ]] || pending=no
+   case $before in
+    "stat: cannot stat '$file': No such file or directory"|"stat: cannot statx '$file': No such file or directory") pending=no ;;
+   esac
    return 0
   fi
   [[ $before == "regular file:$app_uid:600:1:12:"* ]] || return 0
@@ -139,7 +151,7 @@ reserve_pending() (
  fi
  mv -nT -- "$temp" "$STATE/start.pending" && [[ ! -e $temp ]]
 )
-check_tablet_policy() {
+check_guardian_policy() {
  local prefs="$app_root/shared_prefs/private_adb_autostart.xml" meta code
  [[ ! -L shared_prefs && -d shared_prefs && $(stat -c %u shared_prefs) == "$app_uid" ]] || fail 'unsafe guardian preferences directory'
  if [[ -e $prefs.bak || -L $prefs.bak ]]; then retry 'guardian is updating controls'; fi
@@ -210,8 +222,9 @@ read_guardian() {
  local time_pattern='^<long name="phaseElapsedMs" value="(0|[1-9][0-9]{0,12})" />$'
  local retry_pattern='^<long name="nextAttemptElapsedMs" value="(0|[1-9][0-9]{0,12})" />$'
  local boot_pattern='^<string name="retryBoot">([0-9a-f-]{36})</string>$'
+ local candidate_pattern='^<int name="lastCandidatePort" value="([0-9]{1,5})" />$'
  guardian_stopped=no guardian_paused=no guardian_phase=unknown guardian_sample=
- guardian_retry= guardian_retry_boot=
+ guardian_retry= guardian_retry_boot= guardian_candidate=
  [[ ! -L shared_prefs && -d shared_prefs && $(stat -c %u shared_prefs) == "$app_uid" ]] || return 0
  safe_file "$prefs" 660 && [[ -f $prefs ]] || return 0
  size=$(stat -c %s "$prefs") && [[ $size =~ ^[0-9]{1,4}$ ]] && (( size <= 4096 )) || return 0
@@ -225,6 +238,7 @@ read_guardian() {
   if [[ $line =~ $time_pattern ]]; then guardian_sample=${BASH_REMATCH[1]}; fi
   if [[ $line =~ $retry_pattern ]]; then guardian_retry=${BASH_REMATCH[1]}; fi
   if [[ $line =~ $boot_pattern ]]; then guardian_retry_boot=${BASH_REMATCH[1]}; fi
+  if [[ $line =~ $candidate_pattern ]]; then guardian_candidate=${BASH_REMATCH[1]}; fi
  done 2>/dev/null <"$prefs"
 }
 retry_hint() {
@@ -304,6 +318,99 @@ disable_recovery() {
  printf '%s\n' 'Could not confirm that automatic recovery turned off. Run private-adbd status.' >&2
  return 1
 }
+auth_marker="$STATE/native-auth-rejected"
+auth_log_stat() {
+ local path="$PREFIX/tmp/adb.$app_uid.log" meta
+ [[ ! -L $PREFIX/tmp && ! -L $path && -f $path ]] || return 1
+ meta=$(stat -c '%u:%a:%h:%d:%i:%s' -- "$path" 2>/dev/null) || return 1
+ [[ $meta =~ ^$app_uid:(600|640):1:[0-9]+:[0-9]+:[0-9]{1,12}$ ]] || return 1
+ printf '%s\n' "$meta"
+}
+native_log_proves_rejection() {
+ local before=$1 endpoint=$2 after again start count
+ [[ -n $before ]] || return 1
+ after=$(auth_log_stat) || return 1
+ [[ ${before%:*} == "${after%:*}" ]] || return 1
+ start=${before##*:} count=$(( ${after##*:} - ${before##*:} ))
+ (( count > 0 && count <= 65536 )) || return 1
+ # Termux adb can return a generic connection error after a TLS refusal.
+ # Accept only fresh client certificate-refusal and same-thread teardown for
+ # this exact endpoint. Never print, retain, or consult unrelated log output.
+ (set -o pipefail
+  dd if="$PREFIX/tmp/adb.$app_uid.log" iflag=nofollow,nonblock,skip_bytes,count_bytes \
+     skip="$start" count="$count" status=none 2>/dev/null |
+  awk -v target="$endpoint" '
+    /\[client\]: Post-handshake SSL_peek failed \[SSLV3_ALERT_CERTIFICATE_UNKNOWN\]$/ { refused[$1 FS $2 FS $3 FS $4]=1 }
+    / kicking transport / && $NF==target && refused[$1 FS $2 FS $3 FS $4] { found=1 }
+    END {exit !found}'
+ ) || return 1
+ again=$(auth_log_stat) && [[ ${after%:*} == "${again%:*}" && ${again##*:} -ge ${after##*:} ]]
+}
+note_auth_rejection() (
+ local boot now temp
+ # Only the current guardian dispatch can leave evidence for a later no-port
+ # reconnect. A manual port failure is reported immediately, not carried over.
+ [[ ${TABLET_DAEMON_EXPECTED_SERIAL:-} == "$SERIAL" ]] || exit 1
+ read_guardian
+ [[ $guardian_phase == bootstrap && $guardian_candidate == "$port" && -n $guardian_retry ]] || exit 1
+ IFS= read -r boot </proc/sys/kernel/random/boot_id && [[ $boot =~ ^[0-9a-f-]{36}$ ]] || exit 1
+ [[ $guardian_retry_boot == "$boot" ]] || exit 1
+ now=$(boot_clock_ms) && (( now < guardian_retry )) || exit 1
+ safe_file "$auth_marker" 600 || exit 1
+ temp=$(mktemp "$STATE/.native-auth-rejected.XXXXXX") || exit 1
+ trap 'rm -f -- "$temp"' EXIT
+ printf '%s %s %s %s\n' "$boot" "$guardian_retry" "$guardian_candidate" "$now" >"$temp" && mv -fT -- "$temp" "$auth_marker"
+)
+fresh_auth_rejection() {
+ local row boot now sample retry candidate
+ safe_file "$auth_marker" 600 && [[ -f $auth_marker ]] || return 1
+ IFS= read -r -n 80 row <"$auth_marker" &&
+  [[ $row =~ ^([0-9a-f-]{36})\ ([1-9][0-9]{0,12})\ ([1-9][0-9]{0,4})\ (0|[1-9][0-9]{0,12})$ ]] || return 1
+ boot=${BASH_REMATCH[1]} retry=${BASH_REMATCH[2]} candidate=${BASH_REMATCH[3]} sample=${BASH_REMATCH[4]}
+ [[ $boot == "$guardian_retry_boot" && $retry == "$guardian_retry" && $candidate == "$guardian_candidate" &&
+    -n $guardian_sample ]] || return 1
+ cmp -s "$auth_marker" <(printf '%s\n' "$row") || return 1
+ IFS= read -r row </proc/sys/kernel/random/boot_id && [[ $row == "$boot" ]] || return 1
+ now=$(boot_clock_ms) && (( sample <= guardian_sample && guardian_sample <= now && now < retry && now - sample <= 360000 ))
+}
+offer_pairing() {
+ local answer connection pairing code output
+ local wrapper="$PREFIX/bin/private-adbd"
+ printf '%s\n' 'Android rejected the existing Termux key for Wireless debugging.' >&2
+ if [[ ! -t 0 || ! -t 2 ]]; then
+  printf '%s\n' 'Run private-adbd reconnect interactively in Termux to choose whether to pair again.' >&2
+  return 1
+ fi
+ printf '%s' 'Re-pair the existing Termux key? [y/N] ' >&2
+ IFS= read -r -t 120 answer || return 1
+ case $answer in y|Y|yes|Yes|YES) ;; *) printf '%s\n' 'Pairing skipped.' >&2; return 1 ;; esac
+ printf '%s\n' 'Open Android Wireless debugging on trusted Wi-Fi. Keep Settings and Termux visible in split screen; if your device closes the pairing dialog, use the existing computer pairing helper instead.' >&2
+ printf '%s' 'Connection port from the Wireless debugging main screen: ' >&2
+ IFS= read -r -t 180 connection && valid_port "$connection" || retry 'invalid connection port; nothing paired'
+ printf '%s' 'Open Pair device with pairing code and keep the dialog open. Enter its pairing port: ' >&2
+ IFS= read -r -t 180 pairing && valid_port "$pairing" && (( 10#$pairing != 10#$connection )) || retry 'use the separate pairing port; nothing paired'
+ set +x
+ printf '%s' 'Six-digit pairing code (hidden): ' >&2
+ IFS= read -r -s -t 60 code || { printf '\n' >&2; return 1; }
+ printf '\n' >&2
+ [[ $code =~ ^[0-9]{6}$ ]] || retry 'invalid pairing code; nothing paired'
+ if ! output=$(set -o pipefail; printf '%s\n' "$code" | "$wrapper" pair-existing "$pairing"); then
+  unset code
+  retry 'pairing was not confirmed; check the current pairing dialog before trying again'
+ fi
+ unset code
+ case $output in
+  *"Successfully paired to 127.0.0.1:$pairing"|*"Successfully paired to 127.0.0.1:$pairing [guid="*']') ;;
+  *) retry 'pairing was not confirmed; do not repeat pairing blindly' ;;
+ esac
+ printf '%s\n' 'Pairing confirmed. Checking the new authorization and recovering the service...' >&2
+ # One recovery attempt, never recursively offer another pairing.
+ "$wrapper" reconnect "$connection" </dev/null
+}
+pairing_offer_ready() {
+ [[ $guardian_phase == discovery_timeout ]] &&
+  retry_hint >/dev/null && fresh_auth_rejection
+}
 request_recovery() {
  local started now previous_guardian_sample retry request_confirmed=yes
  if [[ $pending == unknown ]]; then pending_hint; return 2; fi
@@ -313,6 +420,7 @@ request_recovery() {
  fi
  read_guardian
  if guardian_blocked; then return 2; fi
+ if pairing_offer_ready; then offer_pairing; return $?; fi
  previous_guardian_sample=$guardian_sample
  check_recovery_am || fail 'Termux cannot start recovery. Check the Termux am command.'
  started=$(boot_clock_ms) || fail 'cannot time recovery safely'
@@ -335,6 +443,7 @@ request_recovery() {
   read_guardian
   if [[ $pending == unknown ]]; then pending_hint; return 2; fi
   if guardian_blocked; then return 2; fi
+  if pairing_offer_ready; then offer_pairing; return $?; fi
   now=$(boot_clock_ms) || break
   if [[ $guardian_phase == waiting_wifi && -n $guardian_sample && $guardian_sample != "$previous_guardian_sample" ]] &&
      (( guardian_sample >= started && guardian_sample <= now )); then
@@ -345,7 +454,9 @@ request_recovery() {
   sleep 2 || break
  done
  if [[ $pending == unknown ]]; then pending_hint; return 2; fi
- if retry=$(retry_hint); then
+ if [[ $cmd == restart && $guardian_phase == discovery_timeout ]]; then
+  printf '%s\n' 'Automatic recovery timed out. On trusted Wi-Fi, open Android Wireless debugging and run private-adbd reconnect <current connection port>.' >&2
+ elif retry=$(retry_hint); then
   printf '%s\n' "$retry" >&2
  elif [[ $pending == yes ]]; then
   pending_hint
@@ -363,8 +474,8 @@ require_adb() {
 }
 local_command=0
 case "$cmd:$#:${2-}" in
- status:1:|status:2:--raw|reconnect:1:|enable:1:|disable:1:) local_command=1 ;;
- reconnect:*|enable:*|disable:*) fail "Run private-adbd $cmd without arguments." ;;
+ status:1:|status:2:--raw|reconnect:1:|restart:1:|enable:1:|disable:1:) local_command=1 ;;
+ enable:*|disable:*) fail "Run private-adbd $cmd without arguments." ;;
  reconcile-pending:*) ;; # The idle path must not require the native client.
  *) require_adb ;;
 esac
@@ -389,7 +500,7 @@ done
 if (( local_command )); then
  observe_local
  case $cmd in
-  reconnect) request_recovery; exit $? ;;
+  reconnect|restart) request_recovery; exit $? ;;
   enable) enable_recovery; exit $? ;;
   disable) disable_recovery; exit $? ;;
  esac
@@ -413,6 +524,7 @@ fi
 [[ -z ${TABLET_DAEMON_EXPECTED_SERIAL:-} || $TABLET_DAEMON_EXPECTED_SERIAL == "$SERIAL" ]] || fail 'app/config identity mismatch'
 for name in session.lock port start.pending; do
  [[ $cmd == reconcile-pending && $name == start.pending ]] && continue
+ [[ $manual_port == yes && $name == port ]] && continue
  if [[ $build_profile == tablet ]]; then
   [[ $name == start.pending || ( $cmd == reconcile-pending && $name == port ) ]] && continue
  fi
@@ -425,7 +537,7 @@ if [[ $build_profile == tablet ]]; then
 fi
 read_pending
 case $cmd in
- start|ensure|reconcile) [[ $pending != unknown ]] || fail 'unknown pending state' ;;
+ start|ensure|reconnect|restart|reconcile) [[ $pending != unknown ]] || fail 'unknown pending state' ;;
  reconcile-pending)
   # A guardian snapshot is advisory. Only this locked observation controls
   # dispatch, and an absent latch is success without entering the ADB path.
@@ -439,7 +551,12 @@ owned_pending=
 if [[ $build_profile == tablet ]]; then
  [[ $pending != unknown ]] || fail 'unknown pending state'
  owned_pending=$pending_id
- case $cmd in start|ensure|reconcile-pending) check_tablet_policy ;; esac
+ case $cmd in start|ensure|reconcile-pending) check_guardian_policy ;; esac
+fi
+existing_only=no
+if [[ $manual_port == yes || $cmd == pair-existing ]]; then
+ check_guardian_policy
+ existing_only=yes
 fi
 # The phone's dedicated local server has its own native-only key and default key HOME.
 # Never copy this public key into private-adbd/authorized_keys.
@@ -447,14 +564,17 @@ if [[ $build_profile == phone ]]; then
  NATIVE_HOME="$STATE/native-home"
  for dir in "$NATIVE_HOME" "$NATIVE_HOME/.android"; do
   [[ ! -L $dir ]] || fail 'unsafe native key directory'
-  if [[ $pending == yes && $cmd != pair ]]; then
-   [[ -d $dir ]] || fail 'missing existing native key directory; pending retained'
+  if [[ $existing_only == yes || ( $pending == yes && $cmd != pair ) ]]; then
+   [[ -d $dir ]] || fail 'missing existing native key directory'
   fi
   [[ -e $dir ]] || mkdir "$dir" || fail 'cannot provision native key directory'
   [[ -d $dir && $(stat -c '%u:%a' "$dir") == "$app_uid:700" ]] || fail 'unsafe native key directory'
  done
  KEY="$NATIVE_HOME/.android/adbkey"
- for file in "$KEY" "$KEY.pub"; do safe_file "$file" 600 || fail 'unsafe native key'; done
+ for file in "$KEY" "$KEY.pub"; do
+  safe_file "$file" 600 || fail 'unsafe native key'
+  if [[ $existing_only == yes && ! -s $file ]]; then fail 'missing existing native key'; fi
+ done
  export ADB_VENDOR_KEYS="$KEY"
 else
  NATIVE_HOME=$HOME
@@ -486,7 +606,7 @@ if [[ $build_profile == phone ]]; then
  safe_file "$KEY.pub" 600 && [[ -s $KEY.pub ]] || fail 'unsafe generated native public key'
 fi
 adb_call 5 -L "tcp:localhost:$adb_port" start-server >/dev/null 2>&1 || { printf '%s\n' 'private-adbd: local ADB server unavailable' >&2; exit 1; }
-if [[ $cmd == pair ]]; then
+if [[ $cmd == pair || $cmd == pair-existing ]]; then
  [[ $# == 2 ]] && valid_port "$2" || fail 'pair requires one pairing port'
  printf '%s\n' 'Enter the Android pairing code here, never in chat.'
  adb_local 60 pair "127.0.0.1:$2"; exit $?
@@ -497,13 +617,35 @@ if [[ -z $port && -f $STATE/port ]]; then
 fi
 valid_port "$port" || fail 'provide the observed native TLS connection port'
 endpoint="127.0.0.1:$port"
-adb_local 5 connect "$endpoint" >/dev/null 2>&1 || exit 1
-transport=$(adb_local 3 -s "$endpoint" transport-id 2>/dev/null) || exit 1
-[[ $transport =~ ^[1-9][0-9]{0,17}$ ]] || exit 1
+native_unavailable() {
+ if [[ $manual_port == yes ]]; then
+  retry 'no authenticated native connection; check the current Wireless debugging connection port and Termux pairing'
+ fi
+ exit 1
+}
+auth_before=
+case $cmd in
+ start|ensure|reconcile-pending|reconnect|restart) auth_before=$(auth_log_stat) || : ;;
+esac
+connect_reply=$(adb_local 5 connect "$endpoint" 2>/dev/null)
+connect_rc=$?
+if [[ $connect_reply == "failed to authenticate to $endpoint" ]] || native_log_proves_rejection "$auth_before" "$endpoint"; then
+ case $cmd in
+  start|ensure|reconcile-pending) note_auth_rejection || : ;;
+ esac
+ if [[ $manual_port == yes ]]; then
+  exec 9>&-
+  offer_pairing; exit $?
+ fi
+ exit 1
+fi
+[[ $connect_rc == 0 ]] || native_unavailable
+transport=$(adb_local 3 -s "$endpoint" transport-id 2>/dev/null) || native_unavailable
+[[ $transport =~ ^[1-9][0-9]{0,17}$ ]] || native_unavailable
 # Pin the verified live transport. If that connection is replaced, its port
 # alias must not select a new transport for the dispatch after identity checks.
-state=$(adb_local 3 -t "$transport" get-state 2>/dev/null) || exit 1
-[[ $state == device ]] || exit 1
+state=$(adb_local 3 -t "$transport" get-state 2>/dev/null) || native_unavailable
+[[ $state == device ]] || native_unavailable
 # Raw -T requires shell-v2. Keep its exit status separate from stdout and
 # compare bytes (Bash command substitutions discard NUL and final LF).
 shell_reply() {
@@ -517,13 +659,17 @@ shell_reply() {
  (( codes[1] == 0 && codes[2] == 0 )) || return 1
  return "${codes[0]}"
 }
-actual=$(shell_reply 5 getprop ro.serialno) || exit 1
+actual=$(shell_reply 5 getprop ro.serialno) || native_unavailable
 expected=$(reply_line "$SERIAL") || fail 'cannot encode expected serial'
 [[ $actual == "$expected" ]] || fail 'wrong device; no control command sent'
-uid=$(shell_reply 5 id -u) || exit 1
+uid=$(shell_reply 5 id -u) || native_unavailable
 expected=$(reply_line 2000) || fail 'cannot encode expected UID'
 [[ $uid == "$expected" ]] || fail 'native channel is not shell UID 2000'
-if [[ $cmd != reconcile-pending ]]; then
+case $cmd in
+ start|ensure|reconcile-pending|reconnect|restart)
+  if safe_file "$auth_marker" 600 && [[ -f $auth_marker ]]; then rm -f -- "$auth_marker" || :; fi ;;
+esac
+if [[ $cmd != reconcile-pending && $manual_port == no ]]; then
  printf '%s\n' "$port" >"$STATE/port" || fail 'cannot save observed port'
 fi
 live_status() { adb_local 8 -t "$transport" shell -T "/system/bin/sh $SERVICE status"; }
@@ -559,7 +705,8 @@ if [[ $cmd == reconcile ]]; then
 else
  # Reserve once, before dispatch. Later attempts can only run the same guard,
  # never replay a bare start or replace an existing unconfirmed record.
- if [[ $pending == no && ( $cmd == start || $cmd == ensure ) ]]; then
+ if [[ $manual_port == yes ]]; then check_guardian_policy; fi
+ if [[ $pending == no && ( $cmd == start || $cmd == ensure || $manual_port == yes ) ]]; then
   if ! reserve_pending; then
    [[ $build_profile != tablet ]] || retry 'cannot reserve start dispatch'
    fail 'cannot reserve start dispatch'
@@ -573,7 +720,7 @@ else
  if [[ $build_profile == tablet ]]; then
   read_pending
   [[ $pending == yes && $pending_id == "$owned_pending" ]] || fail 'pending state changed before recovery'
-  check_tablet_policy
+  check_guardian_policy
  fi
  response=$(shell_reply 30 "$identity_guard/system/bin/sh $SERVICE recover && { ${publisher_recover}printf '%s\n' '$complete' && exit $ack; }")
  result=$?
@@ -590,3 +737,6 @@ fi
 if [[ $cmd == reconcile && $pending == no ]]; then exit 0; fi
 [[ $pending == yes ]] || fail 'pending state changed during dispatch'
 rm -f "$STATE/start.pending" || fail 'cannot clear confirmed dispatch'
+if [[ $manual_port == yes ]]; then
+ printf '%s\n' 'Private ADB recovery confirmed on this device. Turn off Wireless debugging if you enabled it manually.'
+fi

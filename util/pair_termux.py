@@ -49,13 +49,15 @@ def endpoint_port(value):
     return port_number(port)
 
 
-def adb_command(executable: str, *args: str, secret: bytes | None = None, timeout: int = 9) -> tuple[int, bytes]:
+def adb_command(executable: str, *args: str, secret: bytes | None = None, timeout: int = 9,
+                include_stderr: bool = False) -> tuple[int, bytes]:
     env = os.environ.copy()
     env.pop('ADB_TRACE', None)
     result = subprocess.run([executable, *args], capture_output=True, check=False,
                             timeout=timeout, env=env, input=secret,
                             stdin=subprocess.DEVNULL if secret is None else None)
-    return result.returncode, result.stdout.replace(b'\r\n', b'\n')
+    text = result.stdout + (result.stderr if include_stderr else b'')
+    return result.returncode, text.replace(b'\r\n', b'\n')
 
 
 def verify_transport(args, pinned=None):
@@ -70,6 +72,11 @@ def verify_transport(args, pinned=None):
     identity = re.escape(args.serial.encode('ascii')) + rb'\n2000\nu:r:shell:s0\x00?\nEnforcing\n1\n'
     if rc or re.fullmatch(identity, data) is None:
         raise PairingError('Device identity, shell context, or Wireless debugging state does not match.')
+    verify_existing_key(args, transport)
+    return transport
+
+
+def verify_existing_key(args, transport):
     # Validate the original files as their owner. Do not read or generate a key.
     keys = KEY_DIRS[args.profile]
     marker = 'existing-termux-key-ready'
@@ -86,7 +93,6 @@ def verify_transport(args, pinned=None):
                            f"run-as com.termux /system/bin/sh -c '{probe}'")
     if rc or data != (marker + '\n').encode('ascii'):
         raise PairingError('The selected Termux profile does not have a verified existing key and wrapper.')
-    return transport
 
 
 def verify_loopback(args, transport, connection_port):

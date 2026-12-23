@@ -2,6 +2,10 @@
 
 ## Pair the existing on-device Termux ADB key
 
+For Windows and an already-authorized USB device, use the
+[USB pairing harness](../harness/README.md) to pair and recover without knowing
+the current native wireless connection port in advance.
+
 `pair_termux.py` lets Android keep its Wireless debugging pairing dialog open while you type in your computer's terminal. The Android device's Termux installation performs the pairing, **not** the computer's ADB client. This is for reauthorizing the existing Termux client used by the [optional guardian](../integrations/termux/README.md).
 
 ### Requirements

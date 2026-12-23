@@ -454,7 +454,18 @@ args=sys.argv[1:]
 try: os.fstat(9); fd9=True
 except OSError: fd9=False
 with (root/'adb.jsonl').open('a') as f: f.write(json.dumps(dict(args=args,fd9=fd9,home=os.environ.get('HOME'),keys=os.environ.get('ADB_VENDOR_KEYS'),mdns=os.environ.get('ADB_MDNS_AUTO_CONNECT')))+'\\n')
-if 'keygen' in args:
+if 'connect' in args and (root/'connect.reply').exists():
+ reply=root/'connect.reply'
+ sys.stdout.write(reply.read_text())
+ reply.unlink()
+ if (root/'connect.append').exists():
+  log=Path(__file__).resolve().parents[1]/'tmp'/('adb.'+str(os.getuid())+'.log')
+  with log.open('a') as fh: fh.write((root/'connect.append').read_text())
+  (root/'connect.append').unlink()
+elif 'pair' in args:
+ (root/'pair.count').write_text('once')
+ print('Successfully paired to '+args[-1])
+elif 'keygen' in args:
  p=Path(args[-1]); p.write_text('fixture-key-not-cryptographic'); p.chmod(0o600); p.with_suffix('.pub').write_text('fixture-public'); p.with_suffix('.pub').chmod(0o600)
 elif args[-1]=='transport-id':
  assert args[4:6]==['-s','127.0.0.1:37001']
@@ -543,6 +554,153 @@ exit "$(cat "${0%/*}/publisher.code")"
 
 
 class Wrapper(WrapperFixture):
+    def restart_controls(self, *, stopped=False, paused=False):
+        prefs = self.app/'shared_prefs'
+        prefs.mkdir(mode=0o771, exist_ok=True)
+        path = prefs/'private_adb_autostart.xml'
+        path.write_text('<map>\n'
+                        f'    <boolean name="userStopped" value="{str(stopped).lower()}" />\n'
+                        f'    <boolean name="safetyPaused" value="{str(paused).lower()}" />\n</map>\n')
+        path.chmod(0o660)
+
+    def test_restart_with_observed_port_reuses_the_guarded_recovery_path(self):
+        self.restart_controls()
+        keys = self.state/'native-home/.android'
+        keys.parent.mkdir(mode=0o700)
+        keys.mkdir(mode=0o700)
+        for name in ('adbkey', 'adbkey.pub'):
+            (keys/name).write_text('existing fixture only\n')
+            (keys/name).chmod(0o600)
+        cached = self.state/'port'
+        cached.write_bytes(b'39990\n'); cached.chmod(0o600)
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                if pending: self.pending_record()
+                result = self.call('restart', '37001')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('recovery confirmed', result.stdout)
+                self.assertFalse((self.state/'start.pending').exists())
+        self.assertEqual(self.remote_calls(), ['recover', 'publisher ensure'] * 2)
+        self.assertEqual(cached.read_bytes(), b'39990\n')
+        self.assertFalse(any('keygen' in row['args'] for row in self.rows()))
+
+    def test_restart_noninteractive_detects_only_explicit_authentication_refusal(self):
+        self.restart_controls()
+        self.assertEqual(self.call('pair', '37002').returncode, 0)
+        (self.root/'pair.count').unlink()
+        for response, expected in [('failed to connect to 127.0.0.1:37001', 'no authenticated native connection'),
+                                   ('failed to authenticate to 127.0.0.1:37001', 'Android rejected the existing Termux key')]:
+            with self.subTest(response=response):
+                (self.root/'connect.reply').write_text(response+'\n')
+                if 'connect to' in response:
+                    (self.root/'transport.id').write_text('offline')
+                result = self.call('restart', '37001')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(expected, result.stderr)
+        self.assertFalse((self.root/'pair.count').exists())
+        self.assertFalse((self.state/'start.pending').exists())
+        self.assertEqual(self.remote_calls(), [])
+
+    def test_restart_pairing_consent_once_and_no_secret_echo(self):
+        import errno, pty, select, termios, time
+        self.restart_controls()
+        self.assertEqual(self.call('pair', '37002').returncode, 0)
+        (self.root/'pair.count').unlink()
+        installed = self.prefix/'bin/private-adbd'
+        installed.write_text('#!/bin/bash\n' + self.script.read_text().split('\n', 1)[1])
+        installed.chmod(0o700)
+
+        def interact(steps):
+            (self.root/'connect.reply').write_text('failed to authenticate to 127.0.0.1:37001\n')
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([str(installed), 'reconnect', '37001'], stdin=slave, stdout=slave, stderr=slave)
+            os.close(slave)
+            seen = bytearray()
+            deadline = time.monotonic() + 12
+            def read_next():
+                if not select.select([master], [], [], max(0, deadline-time.monotonic()))[0]:
+                    self.fail(f'no next PTY output: {seen!r}')
+                try: data = os.read(master, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO: return False
+                    raise
+                seen.extend(data)
+                return bool(data)
+            try:
+                for marker, response in steps:
+                    while marker not in seen and read_next(): pass
+                    self.assertIn(marker, seen)
+                    if marker == b'(hidden):':
+                        while termios.tcgetattr(master)[3] & termios.ECHO:
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                    os.write(master, response+b'\n')
+                while read_next(): pass
+                return proc.wait(timeout=2), bytes(seen)
+            finally:
+                os.close(master)
+                if proc.poll() is None: proc.kill(); proc.wait(timeout=2)
+
+        rc, output = interact([(b'[y/N]', b'n')])
+        self.assertEqual(rc, 1, output)
+        self.assertIn(b'Pairing skipped', output)
+        self.assertFalse((self.root/'pair.count').exists())
+        self.assertFalse((self.state/'start.pending').exists())
+        rc, output = interact([(b'[y/N]', b'Y'), (b'main screen:', b'37001'),
+                               (b'pairing port:', b'37002'), (b'(hidden):', b'123456')])
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn(b'123456', output)
+        self.assertIn(b'recovery confirmed', output)
+        self.assertEqual(len([row for row in self.rows() if 'pair' in row['args']]), 2)
+        self.assertEqual(self.remote_calls(), ['recover', 'publisher ensure'])
+        self.assertFalse((self.state/'native-auth-rejected').exists())
+
+    def test_reconnect_correlates_fresh_adb_error_then_offers_on_closed_guardian_window(self):
+        import time
+        self.restart_controls()
+        self.assertEqual(self.call('pair', '37002').returncode, 0)
+        fixture = ('12-23 17:00:01.094 123 456 E adb : tls_connection.cpp:291 [client]: Post-handshake SSL_peek failed [SSLV3_ALERT_CERTIFICATE_UNKNOWN]\n'
+                   '12-23 17:00:01.094 123 456 I adb : transport.cpp:1072 kicking transport 0x01 127.0.0.1:37001\n')
+        (self.prefix/'tmp').mkdir(mode=0o700)
+        log = self.prefix/'tmp'/f'adb.{os.getuid()}.log'
+        log.write_text(fixture); log.chmod(0o640)
+        (self.root/'transport.id').write_text('offline')
+        prefs = self.app/'shared_prefs/private_adb_autostart.xml'
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        future = time.clock_gettime_ns(time.CLOCK_BOOTTIME)//1_000_000 + 200_000
+        prefs.write_text(prefs.read_text().replace('</map>', '<string name="phase">bootstrap</string>\n'
+            f'<string name="retryBoot">{boot}</string>\n<long name="nextAttemptElapsedMs" value="{future}" />\n'
+            '<int name="lastCandidatePort" value="37001" />\n</map>'))
+        for new_log, expect_marker in [('', False), (fixture.replace('37001', '37009'), False), (fixture, True)]:
+            (self.root/'connect.reply').write_text('failed to connect to 127.0.0.1:37001\n')
+            (self.root/'connect.append').write_text(new_log)
+            result = self.call('start', '37001', extra={'TABLET_DAEMON_EXPECTED_SERIAL': 'test-serial'})
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (1, '', ''))
+            self.assertEqual((self.state/'native-auth-rejected').exists(), expect_marker)
+        finished = time.clock_gettime_ns(time.CLOCK_BOOTTIME)//1_000_000
+        prefs.write_text(prefs.read_text().replace('>bootstrap<', '>discovery_timeout<').replace('</map>',
+            f'<long name="phaseElapsedMs" value="{finished}" />\n</map>'))
+        lease = prefs.with_name('private_adb_native_lease.xml')
+        lease.write_text('<map>\n<boolean name="ownedFlag" value="false" />\n</map>\n'); lease.chmod(0o660)
+        result = self.call('reconnect')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Android rejected the existing Termux key', result.stderr)
+        self.assertEqual(self.remote_calls(), [])
+
+    def test_restart_refuses_invalid_port_stopped_paused_and_missing_keys(self):
+        self.restart_controls()
+        for value in ('', '0', '65536', '127.0.0.1:37001'):
+            result = self.call('restart', value)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('connection port', result.stderr)
+        for options in ({'stopped': True}, {'paused': True}, {}):
+            self.restart_controls(**options)
+            result = self.call('restart', '37001')
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('guardian' if options else 'existing native key', result.stderr)
+        self.assertEqual((self.rows(), self.remote_calls()), ([], []))
+        self.assertFalse((self.state/'start.pending').exists())
+
     def test_reconcile_pending_stale_observation_is_silent_without_adb(self):
         pending = self.pending_record()
         self.assertEqual(pending.read_bytes(), b'unconfirmed\n')  # guardian's advisory read

@@ -123,8 +123,28 @@ Enable confirmation after verifying the complete set.
 
 The Termux Bash wrapper and shell-owned daemon ELF are both named `private-adbd`
 but have different paths and interfaces: the wrapper above takes
-`status|reconnect|enable|disable|start|ensure|reconcile-pending|reconcile|pair`; `/data/local/tmp/private-adbd/private-adbd`
+`status|reconnect|restart|enable|disable|start|ensure|reconcile-pending|reconcile|pair`; `/data/local/tmp/private-adbd/private-adbd`
 is the existing daemon binary, not the Termux command.
+
+`private-adbd reconnect` requests recovery and waits for local health; it does
+not stop a healthy daemon. `restart` is an alias. If ADB reports or logs a fresh
+authentication rejection for the exact local endpoint, interactive reconnect
+offers `[y/N]`. The default is no.
+Yes runs Android's normal Wireless debugging re-pairing flow for the existing
+key, reads the code without echo, then makes one guarded recovery attempt.
+An ordinary timeout or connection failure does not prompt. Background guardian
+commands never prompt. If switching apps dismisses Android's pairing dialog,
+use the [Windows USB pairing harness](../../harness/README.md) to enter the
+pairing information while the phone stays in Settings. The
+[native Wi-Fi relay](../../util/README.md) is an alternative when already authorized.
+
+If automatic port discovery times out, use the current **connection** port shown
+on Android's Wireless debugging main screen on trusted Wi-Fi:
+`private-adbd reconnect <connection-port>`. Do not
+use the pairing dialog's port or a previously cached value. This path uses the
+existing paired Termux client and guarded recovery; it does not toggle Android
+Wireless debugging, clear a safety pause, or replace a key. Turn off Wireless
+debugging after recovery if you enabled it manually.
 
 ### Safe deployment responsibilities
 
